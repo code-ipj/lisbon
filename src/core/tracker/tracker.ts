@@ -136,6 +136,14 @@ export function createTracker(deps: TrackerDeps) {
         focused = false;
       }),
     heartbeat: (now: number) => step(now, () => {}),
+    /**
+     * Ends the open session now and starts a new one for the same tab (if it is still tracked).
+     * Used when the store switched database files: the old row's id no longer means anything.
+     */
+    split: () =>
+      step(deps.now(), () => {
+        if (open) close(hw);
+      }),
     /** Close sessions left open by a crash/kill at the last known heartbeat. */
     async recover(lastHeartbeat: number, openSessions: { id: number; startTs: number }[]): Promise<void> {
       for (const s of openSessions) {

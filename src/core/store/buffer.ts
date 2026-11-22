@@ -28,6 +28,8 @@ interface State {
   temp: number;
   /** Temp id -> real id for inserts already replayed (kept so late callers still resolve). */
   idMap: Record<string, number>;
+  /** Id of the server database file the real ids here (idMap, queued closes) belong to. */
+  db?: string;
 }
 
 export const BUFFER_KEY = 'lisbon.buffer';
@@ -54,6 +56,7 @@ function sanitize(raw: unknown): State {
   if (typeof r.idMap === 'object' && r.idMap !== null) {
     for (const [k, v] of Object.entries(r.idMap)) if (typeof v === 'number') s.idMap[k] = v;
   }
+  if (typeof r.db === 'string' && r.db) s.db = r.db;
   return s;
 }
 
@@ -164,6 +167,37 @@ export function createBuffer(storage: KvStorage, cap = 5000, onDrop?: DropHandle
         return i >= 0;
       }),
     resolve: (tempId: number) => serial(async () => (await load()).idMap[String(tempId)]),
+    /** The database id last seen from the server (undefined until the first answer that names one). */
+    getDb: () => serial(async () => (await load()).db),
+    /**
+     * Records the database id the server just reported. On a change (the server switched files),
+     * atomically forgets every real id from the old file: the temp -> real map, and queued
+     * closes/completions whose id is real or a temp id already inserted there (the server closed
+     * those rows at the switch). Queued inserts, and closes of their temp ids, stay: they belong
+     * in the new file.
+     */
+    noteDb: (db: string) =>
+      serial(async (): Promise<'same' | 'first' | 'changed'> => {
+        const s = await load();
+        if (s.db === db) return 'same';
+        if (s.db === undefined) {
+          s.db = db;
+          await save(s);
+          return 'first';
+        }
+        const stale = (e: BufferEntry) => {
+          if (e.op !== 'closeSession' && e.op !== 'completeReminder') return false;
+          const id = e.args[0];
+          return typeof id !== 'number' || id > 0 || s.idMap[String(id)] !== undefined;
+        };
+        const dropped = s.entries.filter(stale);
+        s.entries = s.entries.filter((e) => !stale(e));
+        s.idMap = {};
+        s.db = db;
+        await save(s);
+        for (const d of dropped) report(d, 'the server switched database files; this row was closed there');
+        return 'changed';
+      }),
   };
 }
 

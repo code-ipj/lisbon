@@ -260,3 +260,23 @@ describe('seed (startup state, no fake visits)', () => {
     expect(rows).toHaveLength(1);
   });
 });
+
+describe('tracker.split', () => {
+  it('closes the open session and opens a new one for the same tab', async () => {
+    const { rows, clock, tracker } = setup();
+    await tracker.onTabActivated(tab('https://a.com/'));
+    clock.t = 4000;
+    await tracker.split();
+    expect(rows).toEqual([
+      { id: 1, url: 'https://a.com/', domain: 'a.com', title: 't', startTs: 1000, endTs: 4000 },
+      { id: 2, url: 'https://a.com/', domain: 'a.com', title: 't', startTs: 4000, endTs: null },
+    ]);
+  });
+
+  it('does nothing while nothing is tracked', async () => {
+    const { rows, tracker } = setup();
+    await tracker.onTabActivated(tab('chrome://settings'));
+    await tracker.split();
+    expect(rows).toEqual([]);
+  });
+});

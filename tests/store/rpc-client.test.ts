@@ -19,13 +19,13 @@ function mem(): KvStorage {
   };
 }
 
-type Call = { method: string; args: unknown[]; headers: Record<string, string>; url: string };
+type Call = { method: string; args: unknown[]; headers: Record<string, string>; url: string; db?: string };
 
 /** Programmable fake server. */
 function fakeServer() {
   const calls: Call[] = [];
   const state = {
-    mode: 'up' as 'up' | 'down' | '401' | '403' | '500' | '400',
+    mode: 'up' as 'up' | 'down' | '401' | '403' | '500' | '400' | '413',
     nextId: 100,
     failAfter: -1, // number of successful calls before going down
     handler: undefined as undefined | ((c: Call) => unknown),
@@ -35,19 +35,24 @@ function fakeServer() {
     gate: undefined as undefined | ((c: Call) => Promise<void> | undefined),
     rows: new Map<string, number>(),
     closed: [] as number[][],
+    /** Database id reported with every answer; undefined = an old server that reports none. */
+    db: undefined as string | undefined,
   };
   const fetchFn = (async (input: unknown, init?: RequestInit) => {
     const headers = init?.headers as Record<string, string>;
     const url = String(input);
     const body = init?.body ? JSON.parse(String(init.body)) : {};
-    const call: Call = { method: body.method, args: body.args, headers, url };
+    const call: Call = { method: body.method, args: body.args, headers, url, db: body.db };
     if (state.failAfter === 0) {
       state.mode = 'down';
       state.failAfter = -1;
     }
     if (state.failAfter > 0) state.failAfter--;
     const json = (status: number, b: unknown) =>
-      new Response(JSON.stringify(b), { status, headers: { 'content-type': 'application/json' } });
+      new Response(
+        JSON.stringify(status === 200 && state.db !== undefined && b && typeof b === 'object' ? { ...b, db: state.db, dbId: state.db } : b),
+        { status, headers: { 'content-type': 'application/json' } },
+      );
     if (state.mode === 'down') throw new TypeError('fetch failed');
     calls.push(call);
     if (url.endsWith('/health')) {
@@ -60,6 +65,10 @@ function fakeServer() {
     if (state.mode === '403') return json(403, { ok: false, error: 'forbidden' });
     if (state.mode === '500') return json(500, { ok: false, error: 'boom' });
     if (state.mode === '400') return json(400, { ok: false, error: 'invalid args' });
+    if (state.mode === '413') return json(413, { ok: false, error: 'payload too large' });
+    if (call.db !== undefined && state.db !== undefined && call.db !== state.db) {
+      return json(409, { ok: false, error: 'database changed', db: state.db });
+    }
     if (state.handler) return json(200, { ok: true, result: state.handler(call) });
     if (state.gate) await state.gate(call);
     if (call.method.startsWith('insert')) {
@@ -139,14 +148,24 @@ describe('rpc store: live path', () => {
     expect((srv.calls[1]!.args[0] as { clientId: string }).clientId).toBe('c1');
   });
 
-  it('completeReminder omits the 4th arg when undefined and sends null when null', async () => {
+  it('completeReminder sends null for a missing endedTs, then the clientId; closeSession sends the clientId', async () => {
     const { srv, store } = setup();
     await store.completeReminder(1, true, 50);
     await store.completeReminder(2, false, 5, null as unknown as undefined);
     await store.completeReminder(3, false, 5, 999);
+    await store.closeSession(4, 7);
+    expect(srv.calls[0]!.args).toEqual([1, true, 50, null, 'c1']);
+    expect(srv.calls[1]!.args).toEqual([2, false, 5, null, 'c1']);
+    expect(srv.calls[2]!.args).toEqual([3, false, 5, 999, 'c1']);
+    expect(srv.calls[3]!.args).toEqual([4, 7, 'c1']);
+  });
+
+  it('without a clientId closes keep the old shape', async () => {
+    const { srv, store } = setup({ clientId: undefined });
+    await store.completeReminder(1, true, 50);
+    await store.closeSession(4, 7);
     expect(srv.calls[0]!.args).toEqual([1, true, 50]);
-    expect(srv.calls[1]!.args).toEqual([2, false, 5, null]);
-    expect(srv.calls[2]!.args).toEqual([3, false, 5, 999]);
+    expect(srv.calls[1]!.args).toEqual([4, 7]);
   });
 
   it('reads pass through', async () => {
@@ -270,8 +289,8 @@ describe('rpc store: flush', () => {
     await tick();
     await store.flush();
     expect(srv.calls.map((c) => c.method)).toEqual(['insertSession', 'closeSession', 'insertReminder', 'completeReminder']);
-    expect(srv.calls[1]!.args).toEqual([100, 50]);
-    expect(srv.calls[3]!.args).toEqual([101, true, 9]);
+    expect(srv.calls[1]!.args).toEqual([100, 50, 'c1']);
+    expect(srv.calls[3]!.args).toEqual([101, true, 9, null, 'c1']);
     expect(await createBuffer(storage).size()).toBe(0);
     expect(await store.status()).toBe('ok');
   });
@@ -284,7 +303,7 @@ describe('rpc store: flush', () => {
     await store.flush();
     srv.calls.length = 0;
     await store.closeSession(t, 77);
-    expect(srv.calls[0]!.args).toEqual([100, 77]);
+    expect(srv.calls[0]!.args).toEqual([100, 77, 'c1']);
   });
 
   it('orphan temp id with no known insert is dropped and reported (live write)', async () => {
@@ -312,7 +331,7 @@ describe('rpc store: flush', () => {
     await tick();
     await store2.flush();
     expect(srv.calls.map((c) => c.method)).toEqual(['insertSession', 'closeSession', 'insertSession', 'closeSession']);
-    expect(srv.calls[3]!.args).toEqual([101, 6]);
+    expect(srv.calls[3]!.args).toEqual([101, 6, 'c1']);
     expect(await createBuffer(storage).size()).toBe(0);
   });
 
@@ -326,7 +345,7 @@ describe('rpc store: flush', () => {
     await store.flush();
     srv.state.mode = 'up';
     await mk().flush();
-    expect(srv.calls[1]!.args).toEqual([100, 5]);
+    expect(srv.calls[1]!.args).toEqual([100, 5, 'c1']);
   });
 
   it('concurrent flush calls share one run', async () => {
@@ -478,7 +497,7 @@ describe('rpc store: idempotency and races', () => {
     const ids = srv.calls.filter((c) => c.method === 'insertSession').map((c) => (c.args[0] as { requestId: string }).requestId);
     expect(ids.length).toBe(2);
     expect(ids[0]).toBe(ids[1]);
-    expect(srv.state.closed).toEqual([[100, 9]]);
+    expect(srv.state.closed).toEqual([[100, 9, 'c1']]);
     expect(await createBuffer(storage).size()).toBe(0);
   });
 
@@ -509,7 +528,7 @@ describe('rpc store: idempotency and races', () => {
     release();
     await f;
     await store.flush();
-    expect(srv.state.closed).toEqual([[100, 7]]);
+    expect(srv.state.closed).toEqual([[100, 7, 'c1']]);
     expect(await createBuffer(storage).size()).toBe(0);
   });
 
@@ -522,7 +541,7 @@ describe('rpc store: idempotency and races', () => {
     await Promise.all([p1, p2]);
     await store.flush();
     for (const c of srv.calls) if (c.method === 'closeSession') expect((c.args[0] as number) > 0).toBe(true);
-    expect(srv.state.closed).toEqual([[100, 3]]);
+    expect(srv.state.closed).toEqual([[100, 3, 'c1']]);
   });
 
   it('never transmits a non-positive id even if routed to send', async () => {
@@ -556,7 +575,7 @@ describe('rpc store: idempotency and races', () => {
     expect(await createBuffer(storage).size()).toBe(2);
     await mk().flush();
     expect(srv.state.rows.size).toBe(1); // one row despite two insert requests
-    expect(srv.state.closed).toEqual([[100, 5]]);
+    expect(srv.state.closed).toEqual([[100, 5, 'c1']]);
   });
 
   it('other 4xx on a write is buffered and reported unreachable', async () => {
@@ -610,7 +629,7 @@ describe('rpc store: idempotency and races', () => {
     expect(await store.status()).toBe('unconfigured');
     cur.token = TOKEN;
     await store.settingsChanged();
-    expect(srv.state.closed).toEqual([[1, 1]]);
+    expect(srv.state.closed).toEqual([[1, 1, 'c1']]);
     expect(await store.status()).toBe('ok');
     expect(await store.hasPending()).toBe(false);
   });
@@ -729,5 +748,125 @@ describe('rpc store: default timer', () => {
     await vi.advanceTimersByTimeAsync(120_000);
     expect(attempts).toBe(4);
     expect(await store.status()).toBe('ok');
+  });
+});
+
+describe('rpc store: database switches (I1c)', () => {
+  it('learns the db id silently the first time and sends it with closes', async () => {
+    const { srv, store } = setup();
+    const changed = vi.fn();
+    const s2 = (store as unknown as { onDbChanged(cb: () => void): void });
+    s2.onDbChanged(changed);
+    srv.state.db = 'A';
+    const id = await store.insertSession(sess);
+    await store.closeSession(id, 5);
+    await store.completeReminder(9, true, 1);
+    expect(srv.calls[1]!.db).toBe('A');
+    expect(srv.calls[2]!.db).toBe('A');
+    expect(srv.calls[0]!.db).toBeUndefined(); // inserts carry no guard
+    expect(changed).not.toHaveBeenCalled();
+  });
+
+  it('a 409 drops the close, adopts the new id and reports the change', async () => {
+    const { srv, store, onDrop, settle } = setup();
+    const changed = vi.fn();
+    store.onDbChanged(changed);
+    srv.state.db = 'A';
+    const id = await store.insertSession(sess);
+    srv.state.db = 'B';
+    await store.closeSession(id, 5); // id came from A
+    await settle();
+    expect(srv.calls.filter((c) => c.method === 'closeSession')).toHaveLength(1);
+    expect(srv.state.closed).toEqual([]);
+    expect(changed).toHaveBeenCalledTimes(1);
+    expect(onDrop).toHaveBeenCalled();
+    expect(await store.hasPending()).toBe(false);
+    await store.closeSession(id, 6); // still stale: never sent again
+    expect(srv.calls.filter((c) => c.method === 'closeSession')).toHaveLength(1);
+  });
+
+  it('a change seen on any answer makes ids from before it stale; ids issued after it stay valid', async () => {
+    const { srv, store, settle } = setup();
+    const changed = vi.fn();
+    store.onDbChanged(changed);
+    srv.state.db = 'A';
+    const old = await store.insertSession(sess);
+    srv.state.db = 'B';
+    const fresh = await store.insertSession(sess); // the answer reveals B
+    await settle();
+    expect(changed).toHaveBeenCalledTimes(1);
+    await store.closeSession(old, 5);
+    await store.closeSession(fresh, 6);
+    expect(srv.calls.filter((c) => c.method === 'closeSession').map((c) => c.args[0])).toEqual([fresh]);
+    const [o] = (srv.state.handler = () => [{ id: 777, startTs: 1 }], await store.openSessions('c1'));
+    srv.state.handler = undefined;
+    await store.closeSession(o!.id, 7); // ids read after the change are valid too
+    expect(srv.calls.filter((c) => c.method === 'closeSession').map((c) => c.args[0])).toEqual([fresh, 777]);
+  });
+
+  it('a status probe reveals a change too', async () => {
+    const { srv, store, settle } = setup();
+    const changed = vi.fn();
+    store.onDbChanged(changed);
+    srv.state.db = 'A';
+    await store.insertSession(sess);
+    srv.state.db = 'B';
+    await store.settingsChanged(); // drops the cached status
+    expect(await store.status()).toBe('ok');
+    await settle();
+    expect(changed).toHaveBeenCalledTimes(1);
+  });
+
+  it('buffered closes for the old file are dropped on a change; pending inserts still go to the new file', async () => {
+    const { srv, store, storage, tick } = setup();
+    srv.state.db = 'A';
+    const live = await store.insertSession(sess); // 100 in A
+    srv.state.mode = 'down';
+    await store.closeSession(live, 5); // buffered, real id from A
+    const t = await store.insertSession(sess); // buffered insert
+    await store.closeSession(t, 6); // buffered close of a temp id
+    expect(t).toBeLessThan(0);
+    srv.state.mode = 'up';
+    srv.state.db = 'B';
+    await tick();
+    await tick();
+    const methods = srv.calls.filter((c) => c.url.endsWith('/rpc')).map((c) => `${c.method}:${c.db ?? '-'}`);
+    // the stale close is refused (409) and dropped; the insert and its close land in B
+    expect(methods.slice(1)).toEqual(['closeSession:A', 'insertSession:-', 'closeSession:B']);
+    expect(await createBuffer(storage).size()).toBe(0);
+  });
+});
+
+describe('rpc store: size limits (I3)', () => {
+  it('clips url, domain and targetUrl like the title, live and buffered', async () => {
+    const { srv, store, tick } = setup();
+    const long = 'https://a/' + 'x'.repeat(5000);
+    await store.insertSession({ ...sess, url: long, domain: 'd'.repeat(5000), title: 't'.repeat(5000) });
+    await store.insertReminder({ ...rem, targetUrl: long });
+    srv.state.mode = 'down';
+    await store.insertSession({ ...sess, url: long });
+    await store.insertReminder({ ...rem, targetUrl: long });
+    srv.state.mode = 'up';
+    await tick();
+    const ins = srv.calls.filter((c) => c.method?.startsWith('insert'));
+    expect(ins).toHaveLength(4);
+    for (const c of ins) {
+      const o = c.args[0] as Record<string, string>;
+      for (const k of ['url', 'domain', 'title', 'targetUrl']) if (k in o) expect(o[k]!.length).toBeLessThanOrEqual(4096);
+    }
+    expect((ins[0]!.args[0] as { url: string }).url).toBe(long.slice(0, 4096));
+  });
+
+  it('413 is permanent: a live write is not buffered and a buffered entry is dropped', async () => {
+    const { srv, store, onDrop, tick, storage } = setup();
+    srv.state.mode = '413';
+    await expect(store.closeSession(1, 2)).rejects.toThrow();
+    expect(await createBuffer(storage).size()).toBe(0);
+    srv.state.mode = 'down';
+    await store.closeSession(3, 4);
+    srv.state.mode = '413';
+    await tick();
+    expect(await createBuffer(storage).size()).toBe(0);
+    expect(onDrop).toHaveBeenCalled();
   });
 });

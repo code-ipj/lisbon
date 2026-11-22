@@ -125,3 +125,35 @@ describe('buffer', () => {
     expect(await b.push('insertSession', [{}])).toBe(-1);
   });
 });
+
+describe('buffer: database switches', () => {
+  it('first id is recorded, the same id is a no-op, a new id forgets the old file', async () => {
+    const st = mem();
+    const onDrop = vi.fn();
+    const b = createBuffer(st, 5000, onDrop);
+    expect(await b.getDb()).toBeUndefined();
+    expect(await b.noteDb('A')).toBe('first');
+    expect(await b.noteDb('A')).toBe('same');
+    const done = await b.push('insertSession', [{}]); // already inserted in A
+    await b.remove((await b.peek())!.seq, [done!, 7]);
+    await b.push('closeSession', [5, 1]); // real id from A
+    await b.push('closeSession', [done!, 2]); // temp id inserted in A
+    const pending = await b.push('insertSession', [{}]); // not sent yet: belongs in the new file
+    await b.push('closeSession', [pending!, 3]);
+    await b.push('completeReminder', [9, true, 1]);
+    expect(await createBuffer(st).noteDb('B')).toBe('changed');
+    const left = await b.list();
+    expect(left.map((e) => [e.op, e.args[0]])).toEqual([['insertSession', {}], ['closeSession', pending]]);
+    expect(await b.resolve(done!)).toBeUndefined();
+    expect(await b.getDb()).toBe('B');
+  });
+
+  it('reports every dropped entry', async () => {
+    const onDrop = vi.fn();
+    const b = createBuffer(mem(), 5000, onDrop);
+    await b.noteDb('A');
+    await b.push('closeSession', [5, 1]);
+    await b.noteDb('B');
+    expect(onDrop).toHaveBeenCalledTimes(1);
+  });
+});

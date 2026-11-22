@@ -23,6 +23,7 @@ import { addRecoveryPoint, isRecoveryPoint, processRecoveryPoints, type Recovery
 import { isBgRequest, type BgRequest, type BgResponse } from './api';
 import { createStartGuard } from './start-guard';
 import { restoreTabId, type TabLookup } from './restore';
+import { STORED_REMINDER_VERSION, needsNewRow, rehomeReminder, type StoredReminder } from './stored-reminder';
 import { activationDecision, focusChangeDecision, reconcileDecision, type WinState } from './focus';
 
 const HEARTBEAT_ALARM = 'lisbon-heartbeat';
@@ -35,21 +36,35 @@ const STORE_REMINDER = 'activeReminder';
 const SESSION_MARK = 'browserSession';
 const STORE_RECOVERY = 'lisbon.pendingRecovery';
 
-interface StoredReminder {
-  id: number;
-  targetUrl: string;
-  goalMs: number;
-  awayMs: number;
-  createdTs: number;
-  targetTabId: number | null;
-  focusedMs: number;
-}
 
 const log = (...a: unknown[]) => console.error('[lisbon]', ...a);
 
 const onDrop = (e: BufferEntry, reason: string) => console.warn('[lisbon] buffered write dropped:', e.op, reason);
 const buffer = createBuffer(chromeKv(), undefined, onDrop);
 const store = createRpcStore({ getSettings: getConnection, buffer, onDrop });
+// The server switched database files: ids from the old file are void. Re-create this browser's
+// open rows there (the server already ended them in the old file at the switch).
+store.onDbChanged(() => {
+  void started
+    .then(async () => {
+      if (startError) return;
+      await tracker.split();
+      if (reminder) {
+        const now = Date.now();
+        const old = reminderId;
+        const s = await rehomeReminder(
+          { id: reminderId, targetUrl: reminder.targetUrl, goalMs: reminder.goalMs, awayMs: reminder.awayMs,
+            createdTs: reminder.createdTs, targetTabId: reminderTabId, focusedMs: 0 },
+          (r) => store.insertReminder(r), clientId, reminder.focusedMs(now),
+        );
+        if (reminder && reminderId === old) {
+          reminderId = s.id;
+          await persistReminder(now);
+        }
+      }
+    })
+    .catch((e) => log('re-creating open rows after a database switch failed', e));
+});
 // Another context (settings page) changed url/token: retry the buffer and drop the cached status.
 watchSettingsChanges(() => void store.settingsChanged().catch((e) => log('settings change flush failed', e)));
 
@@ -86,6 +101,7 @@ const isTargetFocused = () =>
 async function persistReminder(now: number): Promise<void> {
   if (!reminder) return void (await chrome.storage.local.remove(STORE_REMINDER));
   const s: StoredReminder = {
+    v: STORED_REMINDER_VERSION,
     id: reminderId, targetUrl: reminder.targetUrl, goalMs: reminder.goalMs, awayMs: reminder.awayMs,
     createdTs: reminder.createdTs, targetTabId: reminderTabId, focusedMs: reminder.focusedMs(now),
   };
@@ -188,7 +204,13 @@ async function start(): Promise<void> {
 
   // Restore an in-progress reminder (config + focus time so far).
   try {
-    const s = (await chrome.storage.local.get(STORE_REMINDER))[STORE_REMINDER] as StoredReminder | undefined;
+    let s = (await chrome.storage.local.get(STORE_REMINDER))[STORE_REMINDER] as StoredReminder | undefined;
+    // Written by Lisbon 0.1: its id is a row of the old in-browser database. Give it a server row
+    // (buffered if the server is down) so its completion is recorded, never applied to another row.
+    if (s && needsNewRow(s)) {
+      s = await rehomeReminder(s, (r) => store.insertReminder(r), clientId);
+      await chrome.storage.local.set({ [STORE_REMINDER]: s });
+    }
     if (s) {
       reminderId = s.id;
       let lookup: TabLookup = 'gone';
@@ -427,7 +449,10 @@ chrome.alarms.onAlarm.addListener(
   guarded(async (alarm) => {
     if (alarm.name === HEARTBEAT_ALARM) {
       await heartbeat();
-      // Flushes the buffer (MV3 backoff timers die with the worker), then retries recovery.
+      // MV3 backoff timers die with the worker: flush here, independently of recovery.
+      void store.flush().catch((e) => log('flush failed', e));
+      // Probes the server when the cached status is old; also notices a database switch.
+      void store.status().catch(() => undefined);
       void runRecovery();
       await reconcile();
     }

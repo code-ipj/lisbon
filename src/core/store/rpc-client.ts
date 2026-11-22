@@ -34,6 +34,9 @@ export interface RpcStoreOptions {
   probeTimeoutMs?: number;
 }
 
+/** Ids issued since the last database switch, per table (closes of other real ids are stale). */
+const MAX_ISSUED = 10_000;
+
 export type RpcStore = Store & {
   status(): Promise<ConnectionStatus>;
   flush(): Promise<void>;
@@ -42,6 +45,11 @@ export type RpcStore = Store & {
   settingsChanged(): Promise<void>;
   /** Remove the settings listener and stop scheduled retries. */
   dispose(): void;
+  /**
+   * Called (asynchronously, never inside a store call) when the server reports another database
+   * file than before: ids handed out earlier are void, so open rows must be re-created.
+   */
+  onDbChanged(cb: () => void): void;
 };
 
 const BACKOFF_START = 1000;
@@ -49,7 +57,9 @@ const BACKOFF_MAX = 60_000;
 const REQUEST_TIMEOUT_MS = 10_000;
 const STATUS_TTL_MS = 30_000;
 const PROBE_TIMEOUT_MS = 3000;
-const MAX_TITLE = 4096;
+/** Same limit as the server's string check (and the legacy import clip). */
+const MAX_STR = 4096;
+const clip = (v: string): string => (v.length > MAX_STR ? v.slice(0, MAX_STR) : v);
 
 type Outcome =
   | { kind: 'ok'; result: unknown }
@@ -57,6 +67,7 @@ type Outcome =
   | { kind: 'unauthorized' }
   | { kind: 'transient' }
   | { kind: 'blocked' }
+  | { kind: 'stale' }
   | { kind: 'unconfigured' };
 
 const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -84,6 +95,42 @@ export function createRpcStore(opts: RpcStoreOptions): RpcStore {
   let disposed = false;
   let fallbackTemp = -1_000_000_000;
   let delay = BACKOFF_START;
+  // Database-switch tracking: after a switch seen in this worker life, a close/complete is only
+  // sent for ids learned since (from inserts or reads); anything older pointed into the old file.
+  let switched = false;
+  const issued = { closeSession: new Set<number>(), completeReminder: new Set<number>() };
+  const changeListeners: (() => void)[] = [];
+  const remember = (set: Set<number>, id: unknown) => {
+    if (!switched || typeof id !== 'number' || id <= 0) return;
+    set.add(id);
+    if (set.size > MAX_ISSUED) set.delete(set.values().next().value as number);
+  };
+
+  async function seenDb(db: unknown): Promise<void> {
+    if (typeof db !== 'string' || !db) return;
+    if ((await buffer.noteDb(db)) !== 'changed') return;
+    switched = true;
+    issued.closeSession.clear();
+    issued.completeReminder.clear();
+    for (const cb of changeListeners) {
+      queueMicrotask(() => {
+        try {
+          cb();
+        } catch {
+          /* listener failures are the listener's business */
+        }
+      });
+    }
+  }
+
+  /** Records ids found in a successful answer so later closes for them are known to be current. */
+  function learn(method: string, result: unknown): void {
+    if (!switched) return;
+    if (method === 'insertSession') remember(issued.closeSession, result);
+    else if (method === 'insertReminder') remember(issued.completeReminder, result);
+    else if (method === 'openSessions' && Array.isArray(result)) for (const r of result) remember(issued.closeSession, (r as { id?: unknown })?.id);
+    else if (method === 'openReminders' && Array.isArray(result)) for (const r of result) remember(issued.completeReminder, (r as { id?: unknown })?.id);
+  }
 
   const drop = (e: BufferEntry, reason: string) => {
     try {
@@ -109,17 +156,22 @@ export function createRpcStore(opts: RpcStoreOptions): RpcStore {
     if ((method === 'closeSession' || method === 'completeReminder') && !(Number.isSafeInteger(args[0]) && (args[0] as number) > 0)) {
       return { kind: 'blocked' }; // a temp / non-positive id is never transmitted
     }
+    const isClose = method === 'closeSession' || method === 'completeReminder';
+    if (isClose && switched && !issued[method].has(args[0] as number)) {
+      return { kind: 'stale' }; // the id predates the database switch
+    }
     const c = await conn();
     if (!c) {
       st.v = 'unconfigured';
       return { kind: 'unconfigured' };
     }
+    const db = isClose ? await buffer.getDb() : undefined;
     let res: Response;
     try {
       res = await doFetch(`${c.base}/rpc`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${c.token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ method, args }),
+        body: JSON.stringify(db === undefined ? { method, args } : { method, args, db }),
         signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(REQUEST_TIMEOUT_MS) : undefined,
       });
     } catch {
@@ -130,8 +182,22 @@ export function createRpcStore(opts: RpcStoreOptions): RpcStore {
       st.v = 'unauthorized';
       return { kind: 'unauthorized' };
     }
+    if (res.status === 409) {
+      // The server switched database files since our ids were issued.
+      st.v = 'ok';
+      try {
+        await seenDb(((await res.json()) as { db?: unknown }).db);
+      } catch {
+        /* no body: the next answer tells us */
+      }
+      return { kind: 'stale' };
+    }
+    if (res.status === 413) {
+      st.v = 'ok'; // permanent: the same body will always be too large
+      return { kind: 'invalid', status: 413 };
+    }
     if (res.status !== 400 && res.status >= 400) {
-      // 404/405/413/415...: wrong service or an old server, not a poison entry.
+      // 404/405/415...: wrong service or an old server, not a poison entry.
       st.v = 'unreachable';
       return { kind: 'transient' };
     }
@@ -155,7 +221,10 @@ export function createRpcStore(opts: RpcStoreOptions): RpcStore {
       return { kind: 'transient' };
     }
     st.v = 'ok';
-    return { kind: 'ok', result: (body as { result?: unknown }).result };
+    const result = (body as { result?: unknown }).result;
+    await seenDb((body as { db?: unknown }).db);
+    learn(method, result);
+    return { kind: 'ok', result };
   }
 
   // ---- flush ----------------------------------------------------------
@@ -203,6 +272,11 @@ export function createRpcStore(opts: RpcStoreOptions): RpcStore {
       }
       if (out.kind === 'invalid') {
         drop(entry, `rejected by server (${out.status})`);
+        await buffer.remove(entry.seq);
+        continue;
+      }
+      if (out.kind === 'stale') {
+        drop(entry, 'the server switched database files; this row was closed there');
         await buffer.remove(entry.seq);
         continue;
       }
@@ -262,6 +336,10 @@ export function createRpcStore(opts: RpcStoreOptions): RpcStore {
       return typeof out.result === 'number' ? out.result : undefined;
     }
     if (out.kind === 'invalid') throw new Error(`Invalid request rejected by server (${out.status})`);
+    if (out.kind === 'stale') {
+      drop({ seq: 0, op, args: decision.args }, 'the server switched database files; this row was closed there');
+      return undefined;
+    }
     // Transient / unauthorized / unconfigured / blocked: keep the data, never throw.
     let tmp: number | undefined;
     try {
@@ -303,6 +381,13 @@ export function createRpcStore(opts: RpcStoreOptions): RpcStore {
         signal: AbortSignal.timeout(opts.probeTimeoutMs ?? PROBE_TIMEOUT_MS),
       });
       st.v = res.status === 401 || res.status === 403 ? 'unauthorized' : res.ok ? 'ok' : 'unreachable';
+      if (res.ok) {
+        try {
+          await seenDb(((await res.json()) as { dbId?: unknown }).dbId);
+        } catch {
+          /* older server or no body: fine */
+        }
+      }
     } catch {
       st.v = 'unreachable';
     }
@@ -320,18 +405,25 @@ export function createRpcStore(opts: RpcStoreOptions): RpcStore {
   return {
     async insertSession(s) {
       const row = await prepare(s);
-      if (row.title.length > MAX_TITLE) row.title = row.title.slice(0, MAX_TITLE);
+      row.url = clip(row.url);
+      row.domain = clip(row.domain);
+      row.title = clip(row.title);
       return (await write('insertSession', [row])) as number;
     },
-    async closeSession(id, endTs) {
-      await write('closeSession', [id, endTs]);
+    async closeSession(id, endTs, clientId) {
+      const cid = clientId ?? (await opts.getSettings()).clientId;
+      await write('closeSession', cid ? [id, endTs, cid] : [id, endTs]);
     },
     async insertReminder(r) {
-      return (await write('insertReminder', [await prepare(r)])) as number;
+      const row = await prepare(r);
+      row.targetUrl = clip(row.targetUrl);
+      return (await write('insertReminder', [row])) as number;
     },
-    async completeReminder(id, achieved, focusedMs, endedTs) {
+    async completeReminder(id, achieved, focusedMs, endedTs, clientId) {
+      const cid = clientId ?? (await opts.getSettings()).clientId;
       const args: unknown[] = [id, achieved, focusedMs];
-      if (endedTs !== undefined) args.push(endedTs);
+      if (cid) args.push(endedTs ?? null, cid);
+      else if (endedTs !== undefined) args.push(endedTs);
       await write('completeReminder', args);
     },
     sessionsInRange: (from, to) => read('sessionsInRange', [from, to]),
@@ -350,6 +442,9 @@ export function createRpcStore(opts: RpcStoreOptions): RpcStore {
     dispose() {
       disposed = true;
       unsubscribe();
+    },
+    onDbChanged(cb) {
+      changeListeners.push(cb);
     },
   };
 }
