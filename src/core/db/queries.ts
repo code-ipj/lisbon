@@ -69,19 +69,20 @@ export async function listReminders(db: Db): Promise<Reminder[]> {
   }));
 }
 
-/**
- * Sessions never closed (end_ts IS NULL), oldest first. Used for crash recovery.
- * With a clientId only that client's rows are returned; without one, all rows (legacy single-client use).
- */
-export async function openSessions(db: Db, clientId?: string): Promise<{ id: number; startTs: number }[]> {
-  const rows = clientId === undefined
-    ? await db.all<{ id: number; start_ts: number }>(
-        'SELECT id, start_ts FROM sessions WHERE end_ts IS NULL ORDER BY start_ts, id',
-      )
-    : await db.all<{ id: number; start_ts: number }>(
-        'SELECT id, start_ts FROM sessions WHERE end_ts IS NULL AND client_id = ? ORDER BY start_ts, id',
-        [clientId],
-      );
+/** This client's sessions never closed (end_ts IS NULL), oldest first. Used for crash recovery. */
+export async function openSessions(db: Db, clientId: string): Promise<{ id: number; startTs: number }[]> {
+  const rows = await db.all<{ id: number; start_ts: number }>(
+    'SELECT id, start_ts FROM sessions WHERE end_ts IS NULL AND client_id = ? ORDER BY start_ts, id',
+    [clientId],
+  );
+  return rows.map((r) => ({ id: num(r.id), startTs: num(r.start_ts) }));
+}
+
+/** @deprecated Legacy single-client helper for the current extension code; removed in Task 5. */
+export async function openSessionsAll(db: Db): Promise<{ id: number; startTs: number }[]> {
+  const rows = await db.all<{ id: number; start_ts: number }>(
+    'SELECT id, start_ts FROM sessions WHERE end_ts IS NULL ORDER BY start_ts, id',
+  );
   return rows.map((r) => ({ id: num(r.id), startTs: num(r.start_ts) }));
 }
 

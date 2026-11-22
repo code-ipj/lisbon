@@ -8,7 +8,7 @@ import {
   insertReminder,
   insertSession,
   listReminders,
-  openSessions,
+  openSessionsAll,
   sessionsInRange,
 } from '../../src/core/db/queries';
 
@@ -115,19 +115,19 @@ describe('reminders', () => {
   });
 });
 
-describe('openSessions', () => {
+describe('openSessionsAll', () => {
   it('returns only sessions with end_ts IS NULL, oldest first', async () => {
     const a = await insertSession(db, sess({ startTs: 300 }));
     const b = await insertSession(db, sess({ startTs: 100 }));
     const c = await insertSession(db, sess({ startTs: 200 }));
     await closeSession(db, c, 250);
-    expect(await openSessions(db)).toEqual([
+    expect(await openSessionsAll(db)).toEqual([
       { id: b, startTs: 100 },
       { id: a, startTs: 300 },
     ]);
   });
 
   it('returns [] when nothing is open', async () => {
-    expect(await openSessions(db)).toEqual([]);
+    expect(await openSessionsAll(db)).toEqual([]);
   });
 });

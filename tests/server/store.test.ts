@@ -1,12 +1,12 @@
-import { mkdtemp, writeFile, stat, readFile } from 'node:fs/promises';
+import { mkdtemp, writeFile, stat, readFile, mkdir, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { connect } from '@tursodatabase/database';
 import { openDb, type Db } from '../../src/core/db/db-worker';
 import { migrate } from '../../src/core/db/schema';
-import { insertReminder, insertSession, openReminders, openSessions } from '../../src/core/db/queries';
-import { saveConfig, loadConfig } from '../../server/config';
+import { insertReminder, insertSession, openReminders, openSessions, openSessionsAll } from '../../src/core/db/queries';
+import { saveConfig, loadConfig, ConfigError } from '../../server/config';
 import { createStore } from '../../server/store';
 
 const sess = (o = {}) => ({ url: 'https://a.com', domain: 'a.com', title: 'A', startTs: 1, endTs: null, ...o });
@@ -35,7 +35,7 @@ describe('clientId queries', () => {
   it('rows without clientId store null and are not returned for a client', async () => {
     await insertSession(db, sess());
     expect(await openSessions(db, 'a')).toEqual([]);
-    expect(await openSessions(db)).toHaveLength(1);
+    expect(await openSessionsAll(db)).toHaveLength(1);
   });
 
   it('migrate adds client_id to older tables', async () => {
@@ -97,13 +97,88 @@ describe('server store', () => {
     expect(await store.openSessions('a')).toHaveLength(1);
   });
 
-  it('operations queued during a switch land on a consistent db', async () => {
-    const { store, root } = await setup();
-    const next = join(root, 'three.db');
-    const before = store.insertSession(sess({ clientId: 'a' }));
-    const sw = store.setDbPath(next);
-    const after = store.insertSession(sess({ clientId: 'a' }));
-    await Promise.all([before, sw, after]);
+  it('queue stays usable after a rejected setDbPath', async () => {
+    const { store } = await setup();
+    await expect(store.setDbPath('rel.db')).rejects.toThrow();
+    await expect(store.insertSession(sess({ clientId: 'a' }))).resolves.toBeGreaterThan(0);
+  });
+
+  it('normalises the path: /x/../one.db is a no-op', async () => {
+    const { store, root, dbPath } = await setup();
+    await store.insertSession(sess({ clientId: 'a' }));
+    await store.setDbPath(join(root, 'sub', '..', 'one.db'));
+    expect(store.getDbPath()).toBe(dbPath);
     expect(await store.openSessions('a')).toHaveLength(1);
+  });
+
+  it('rejects directories, symlinks to non-db files, dangling symlinks; accepts empty files', async () => {
+    const { store, root } = await setup();
+    const dir = join(root, 'dir.db');
+    await mkdir(dir);
+    await expect(store.setDbPath(dir)).rejects.toThrow(/not a file/);
+    const txt = join(root, 'plain.txt');
+    await writeFile(txt, 'hello hello hello hello');
+    await symlink(txt, join(root, 'link.db'));
+    await expect(store.setDbPath(join(root, 'link.db'))).rejects.toThrow(/not a Turso/);
+    await symlink(join(root, 'nowhere'), join(root, 'dangling.db'));
+    await expect(store.setDbPath(join(root, 'dangling.db'))).rejects.toThrow(/dangling/);
+    const empty = join(root, 'empty.db');
+    await writeFile(empty, '');
+    await store.setDbPath(empty);
+    expect(store.getDbPath()).toBe(empty);
+  });
+
+  it('concurrent setDbPath calls serialize', async () => {
+    const { store, root } = await setup();
+    const a = join(root, 'a.db');
+    const b = join(root, 'b.db');
+    await Promise.all([store.setDbPath(a), store.setDbPath(b)]);
+    expect(store.getDbPath()).toBe(b);
+    await store.insertSession(sess({ clientId: 'x' }));
+    expect(await store.openSessions('x')).toHaveLength(1);
+  });
+
+  it('config-write failure leaves path, handle and data unchanged', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'lisbon-store-'));
+    const configDir = join(root, 'cfg');
+    const dbPath = join(root, 'one.db');
+    const cfg = await loadConfig(configDir, { platform: 'linux', home: root });
+    await saveConfig(configDir, { ...cfg, dbPath });
+    const store = await createStore({ configDir, writeConfig: async () => { throw new Error('disk full'); } });
+    await store.insertSession(sess({ clientId: 'a' }));
+    await expect(store.setDbPath(join(root, 'two.db'))).rejects.toThrow(/disk full/);
+    expect(store.getDbPath()).toBe(dbPath);
+    expect(await store.openSessions('a')).toHaveLength(1);
+    await store.insertSession(sess({ clientId: 'a' }));
+    expect((await loadConfig(configDir)).dbPath).toBe(dbPath);
+  });
+
+  it('corrupt config: setDbPath fails and the file is untouched', async () => {
+    const { store, root, configDir } = await setup();
+    const file = join(configDir, 'config.json');
+    await writeFile(file, '{ not json');
+    await expect(store.setDbPath(join(root, 'two.db'))).rejects.toBeInstanceOf(ConfigError);
+    expect(await readFile(file, 'utf8')).toBe('{ not json');
+    expect(store.getDbPath()).toBe(join(root, 'one.db'));
+  });
+
+  it('operations queued during a switch land in the right file', async () => {
+    const { store, root, dbPath } = await setup();
+    const next = join(root, 'three.db');
+    const before = store.insertSession(sess({ clientId: 'a', title: 'before' }));
+    const sw = store.setDbPath(next);
+    const after = store.insertSession(sess({ clientId: 'a', title: 'after' }));
+    await Promise.all([before, sw, after]);
+    await store.setDbPath(join(root, 'four.db')); // releases both earlier files
+    const titles = async (f: string) => {
+      const d = await openDb({ path: f, connect });
+      try {
+        return (await d.all<{ title: string }>('SELECT title FROM sessions')).map((r) => r.title);
+      } finally {
+        await d.close();
+      }
+    };
+    expect(await titles(dbPath)).toEqual(['before']);
+    expect(await titles(next)).toEqual(['after']);
   });
 });

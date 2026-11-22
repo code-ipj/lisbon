@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
-import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { isAbsolute, join } from 'node:path';
 
 export interface Config { token: string; port: number; dbPath: string }
 
@@ -18,31 +18,68 @@ export function defaultDbPath(platform: string, home: string): string {
 
 export const configPath = (dir: string): string => join(dir, 'config.json');
 
+export class ConfigError extends Error {
+  constructor(file: string, detail: string) {
+    super(`Invalid Lisbon config file ${file}: ${detail}. Fix the file or delete it to start fresh.`);
+    this.name = 'ConfigError';
+  }
+}
+
+/** Atomic write: temp file (0600) in the same directory, then rename over the target. */
 export async function saveConfig(dir: string, cfg: Config): Promise<void> {
   await mkdir(dir, { recursive: true, mode: 0o700 });
   const file = configPath(dir);
-  await writeFile(file, JSON.stringify(cfg, null, 2), { mode: 0o600 });
-  await chmod(file, 0o600);
+  const tmp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  try {
+    await writeFile(tmp, JSON.stringify(cfg, null, 2), { mode: 0o600 });
+    await chmod(tmp, 0o600);
+    await rename(tmp, file);
+  } catch (e) {
+    await rm(tmp, { force: true }).catch(() => undefined);
+    throw e;
+  }
 }
 
-/** Reads the config, creating token and defaults on first run. */
+function validate(file: string, raw: unknown, defaults: Config | null): Config {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) throw new ConfigError(file, 'not a JSON object');
+  const o = raw as Record<string, unknown>;
+  if (typeof o.token !== 'string' || !/^[0-9a-f]{64}$/.test(o.token)) throw new ConfigError(file, 'token must be 64 hex characters');
+  const port = o.port === undefined && defaults ? defaults.port : o.port;
+  if (typeof port !== 'number' || !Number.isInteger(port) || port < 1024 || port > 65535) {
+    throw new ConfigError(file, 'port must be an integer between 1024 and 65535');
+  }
+  const dbPath = o.dbPath === undefined && defaults ? defaults.dbPath : o.dbPath;
+  if (typeof dbPath !== 'string' || !isAbsolute(dbPath)) throw new ConfigError(file, 'dbPath must be an absolute path');
+  return { token: o.token, port, dbPath };
+}
+
+/**
+ * Reads the config. A missing file creates defaults; an unreadable or invalid file throws
+ * ConfigError and is never overwritten.
+ */
 export async function loadConfig(
   dir: string,
   env: { platform: string; home: string } = { platform: process.platform, home: process.env.HOME ?? '' },
 ): Promise<Config> {
-  let existing: Partial<Config> = {};
+  const file = configPath(dir);
+  let text: string;
   try {
-    existing = JSON.parse(await readFile(configPath(dir), 'utf8')) as Partial<Config>;
-  } catch {
-    // first run or unreadable: fall through to defaults
+    text = await readFile(file, 'utf8');
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw new ConfigError(file, `cannot read (${(e as Error).message})`);
+    const cfg: Config = {
+      token: randomBytes(32).toString('hex'),
+      port: DEFAULT_PORT,
+      dbPath: defaultDbPath(env.platform, env.home),
+    };
+    await saveConfig(dir, cfg);
+    return cfg;
   }
-  const cfg: Config = {
-    token: typeof existing.token === 'string' && /^[0-9a-f]{64}$/.test(existing.token)
-      ? existing.token
-      : randomBytes(32).toString('hex'),
-    port: typeof existing.port === 'number' ? existing.port : DEFAULT_PORT,
-    dbPath: typeof existing.dbPath === 'string' ? existing.dbPath : defaultDbPath(env.platform, env.home),
-  };
-  if (JSON.stringify(cfg) !== JSON.stringify(existing)) await saveConfig(dir, cfg);
-  return cfg;
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    throw new ConfigError(file, 'not valid JSON');
+  }
+  return validate(file, raw, { token: '', port: DEFAULT_PORT, dbPath: defaultDbPath(env.platform, env.home) });
 }

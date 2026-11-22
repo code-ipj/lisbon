@@ -1,9 +1,9 @@
-import { access, constants, open, stat } from 'node:fs/promises';
-import { basename, dirname, isAbsolute } from 'node:path';
+import { access, constants, lstat, mkdir, open, realpath, stat } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, normalize, resolve } from 'node:path';
 import * as q from '../src/core/db/queries';
 import { migrate } from '../src/core/db/schema';
 import type { Store } from '../src/core/store/types';
-import { loadConfig, saveConfig } from './config';
+import { loadConfig, saveConfig, type Config } from './config';
 import { openNodeDb, type NodeDb } from './db';
 
 export interface ServerStore extends Store {
@@ -13,29 +13,37 @@ export interface ServerStore extends Store {
 
 const SQLITE_MAGIC = 'SQLite format 3\0';
 
-async function validateNewPath(path: string): Promise<void> {
-  if (!isAbsolute(path)) throw new Error('Path must be absolute');
+/** Returns the normalised absolute path if it is acceptable as a database location. */
+async function validateNewPath(input: string): Promise<string> {
+  if (!isAbsolute(input)) throw new Error('Path must be absolute');
+  const path = resolve(normalize(input));
   if (!basename(path).endsWith('.db')) throw new Error('File name must end in .db');
-  let dirStat;
+  let parent: string;
   try {
-    dirStat = await stat(dirname(path));
+    parent = await realpath(dirname(path));
+    if (!(await stat(parent)).isDirectory()) throw new Error('not a directory');
   } catch {
     throw new Error('Parent directory does not exist');
   }
-  if (!dirStat.isDirectory()) throw new Error('Parent is not a directory');
   try {
-    await access(dirname(path), constants.W_OK);
+    await access(parent, constants.W_OK);
   } catch {
     throw new Error('Parent directory is not writable');
+  }
+  let link;
+  try {
+    link = await lstat(path);
+  } catch {
+    return path; // does not exist yet: will be created
   }
   let st;
   try {
     st = await stat(path);
   } catch {
-    return; // does not exist yet: will be created
+    throw new Error(link.isSymbolicLink() ? 'Path is a dangling symlink' : 'Path is not accessible');
   }
   if (!st.isFile()) throw new Error('Path is not a file');
-  if (st.size === 0) return;
+  if (st.size === 0) return path;
   const fh = await open(path, 'r');
   try {
     const buf = Buffer.alloc(16);
@@ -44,12 +52,17 @@ async function validateNewPath(path: string): Promise<void> {
   } finally {
     await fh.close();
   }
+  return path;
 }
 
-export async function createStore(opts: { configDir: string }): Promise<ServerStore> {
+export async function createStore(opts: {
+  configDir: string;
+  /** Injected in tests; defaults to the atomic saveConfig. */
+  writeConfig?: (dir: string, cfg: Config) => Promise<void>;
+}): Promise<ServerStore> {
   const cfg = await loadConfig(opts.configDir);
   let dbPath = cfg.dbPath;
-  const { mkdir } = await import('node:fs/promises');
+  const writeConfig = opts.writeConfig ?? saveConfig;
   await mkdir(dirname(dbPath), { recursive: true });
   let db: NodeDb = await openNodeDb(dbPath);
   await migrate(db);
@@ -75,20 +88,21 @@ export async function createStore(opts: { configDir: string }): Promise<ServerSt
     getDbPath: () => dbPath,
     setDbPath: (path) =>
       run(async () => {
-        await validateNewPath(path);
-        if (path === dbPath) return;
-        const next = await openNodeDb(path);
+        const target = await validateNewPath(path);
+        if (target === dbPath) return;
+        const current = await loadConfig(opts.configDir); // throws ConfigError on a corrupt file: never rewrite it
+        const next = await openNodeDb(target);
         try {
           await migrate(next);
+          await writeConfig(opts.configDir, { ...current, dbPath: target });
         } catch (e) {
           await next.close().catch(() => undefined);
           throw e;
         }
         const old = db;
         db = next;
-        dbPath = path;
+        dbPath = target;
         await old.close().catch(() => undefined);
-        await saveConfig(opts.configDir, { ...(await loadConfig(opts.configDir)), dbPath: path });
       }),
   };
 }

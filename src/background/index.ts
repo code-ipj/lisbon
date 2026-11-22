@@ -12,7 +12,7 @@
  */
 import { createTracker, type IdleState, type TabInfo } from '../core/tracker/tracker';
 import { startReminder, type ActiveReminder, type ReminderAction } from '../core/reminders/reminders';
-import { closeSession, completeReminder, insertReminder, insertSession, listReminders, openSessions } from '../core/db/queries';
+import { closeSession, completeReminder, insertReminder, insertSession, listReminders, openSessionsAll } from '../core/db/queries';
 import { isDbMessage } from '../core/db/messages';
 import type { Db } from '../core/db/db-worker';
 import { createDbAccess, type DbAccess } from './db-access';
@@ -145,7 +145,7 @@ async function start(): Promise<void> {
   // Crash/restart recovery: close whatever the previous life left open, at its last heartbeat.
   try {
     const hb = ((await chrome.storage.local.get(STORE_HB))[STORE_HB] as number | undefined) ?? 0;
-    await tracker.recover(hb, await openSessions(db));
+    await tracker.recover(hb, await openSessionsAll(db));
   } catch (e) {
     log('recovery failed', e);
   }

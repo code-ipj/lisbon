@@ -4,7 +4,7 @@ import { createDbClient, type DbRequest, type DbResponse } from '../../src/core/
 import { createDbHandler } from '../../src/core/db/owner';
 import { openDb } from '../../src/core/db/db-worker';
 import { migrate } from '../../src/core/db/schema';
-import { insertSession, openSessions } from '../../src/core/db/queries';
+import { insertSession, openSessionsAll } from '../../src/core/db/queries';
 
 function deferred<T = void>() {
   let resolve!: (v: T) => void;
@@ -101,7 +101,7 @@ describe('db handler (owner side) + client end to end', () => {
     });
     const id = await insertSession(client, { url: 'https://a.com', domain: 'a.com', title: 'A', startTs: 5, endTs: null });
     expect(id).toBe(1);
-    expect(await openSessions(client)).toEqual([{ id: 1, startTs: 5 }]);
+    expect(await openSessionsAll(client)).toEqual([{ id: 1, startTs: 5 }]);
   });
 
   it('returns ok:false for bad sql instead of throwing, and ping is answered', async () => {

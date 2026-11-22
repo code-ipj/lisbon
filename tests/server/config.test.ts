@@ -1,8 +1,8 @@
-import { mkdtemp, stat, readFile } from 'node:fs/promises';
+import { mkdtemp, stat, readFile, writeFile, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { defaultConfigDir, defaultDbPath, loadConfig } from '../../server/config';
+import { ConfigError, defaultConfigDir, defaultDbPath, loadConfig } from '../../server/config';
 
 const env = { platform: 'linux', home: '/h' };
 
@@ -25,5 +25,24 @@ describe('config', () => {
     expect(defaultDbPath('darwin', '/Users/u')).toBe('/Users/u/Library/Application Support/Lisbon/lisbon.db');
     expect(defaultDbPath('win32', 'C:/u')).toBe('C:/u/.lisbon/lisbon.db');
     expect(defaultConfigDir('linux', '/h')).toBe('/h/.config/lisbon');
+  });
+
+  it('corrupt or invalid config throws ConfigError and is never overwritten', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'lisbon-cfg-'));
+    const file = join(dir, 'config.json');
+    const good = 'a'.repeat(64);
+    for (const body of [
+      '{ nope', '[]', '{"token":"short","port":27183,"dbPath":"/x.db"}',
+      `{"token":"${good}","port":80,"dbPath":"/x.db"}`,
+      `{"token":"${good}","port":27183.5,"dbPath":"/x.db"}`,
+      `{"token":"${good}","port":27183,"dbPath":"rel.db"}`,
+    ]) {
+      await writeFile(file, body);
+      const err = await loadConfig(dir, env).catch((e) => e);
+      expect(err).toBeInstanceOf(ConfigError);
+      expect(err.message).toContain(file);
+      expect(await readFile(file, 'utf8')).toBe(body);
+    }
+    expect((await readdir(dir)).filter((f) => f.endsWith('.tmp'))).toEqual([]);
   });
 });
