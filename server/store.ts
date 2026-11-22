@@ -9,6 +9,7 @@ import { openNodeDb, type NodeDb } from './db';
 export interface ServerStore extends Store {
   getDbPath(): string;
   setDbPath(path: string): Promise<void>;
+  close(): Promise<void>;
 }
 
 const SQLITE_MAGIC = 'SQLite format 3\0';
@@ -86,6 +87,7 @@ export async function createStore(opts: {
     openSessions: (clientId) => run(() => q.openSessions(db, clientId)),
     openReminders: (clientId) => run(() => q.openReminders(db, clientId)),
     getDbPath: () => dbPath,
+    close: () => run(() => db.close()),
     setDbPath: (path) =>
       run(async () => {
         const target = await validateNewPath(path);

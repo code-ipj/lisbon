@@ -1,0 +1,241 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import type { ServerStore } from './store';
+
+const MAX_BODY = 1024 * 1024;
+const MAX_STR = 4096;
+const MAX_CLIENT_ID = 128;
+
+const VERSION: string = (() => {
+  try {
+    const raw = readFileSync(new URL('../package.json', import.meta.url), 'utf8');
+    return String((JSON.parse(raw) as { version?: unknown }).version ?? 'unknown');
+  } catch {
+    return 'unknown';
+  }
+})();
+
+class HttpError extends Error {
+  constructor(readonly status: number, readonly body: unknown, readonly closeConn = false) {
+    super('http error');
+  }
+}
+const INVALID = (): HttpError => new HttpError(400, { ok: false, error: 'invalid arguments' });
+
+// ---- argument validators: return cleaned arguments or throw INVALID ----
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+const num = (v: unknown): number => {
+  if (typeof v !== 'number' || !Number.isFinite(v)) throw INVALID();
+  return v;
+};
+const numOrNull = (v: unknown): number | null => (v === null ? null : num(v));
+const id = (v: unknown): number => {
+  if (typeof v !== 'number' || !Number.isInteger(v) || v <= 0) throw INVALID();
+  return v;
+};
+const str = (v: unknown): string => {
+  if (typeof v !== 'string' || v.length > MAX_STR) throw INVALID();
+  return v;
+};
+const clientId = (v: unknown): string => {
+  if (typeof v !== 'string' || v.length === 0 || v.length > MAX_CLIENT_ID) throw INVALID();
+  return v;
+};
+const arity = (args: unknown[], min: number, max = min): void => {
+  if (args.length < min || args.length > max) throw INVALID();
+};
+
+type Validator = (args: unknown[]) => unknown[];
+const validators: Record<string, Validator> = {
+  insertSession: (a) => {
+    arity(a, 1);
+    const o = a[0];
+    if (!isObj(o)) throw INVALID();
+    return [{ url: str(o.url), domain: str(o.domain), title: str(o.title), startTs: num(o.startTs), endTs: numOrNull(o.endTs), clientId: clientId(o.clientId) }];
+  },
+  closeSession: (a) => {
+    arity(a, 2);
+    return [id(a[0]), num(a[1])];
+  },
+  sessionsInRange: (a) => {
+    arity(a, 2);
+    const from = num(a[0]);
+    const to = num(a[1]);
+    if (from > to) throw INVALID();
+    return [from, to];
+  },
+  insertReminder: (a) => {
+    arity(a, 1);
+    const o = a[0];
+    if (!isObj(o)) throw INVALID();
+    if (o.achieved !== null && typeof o.achieved !== 'boolean') throw INVALID();
+    return [{
+      targetUrl: str(o.targetUrl), goalMs: num(o.goalMs), awayMs: num(o.awayMs), createdTs: num(o.createdTs),
+      endedTs: numOrNull(o.endedTs), focusedMs: num(o.focusedMs), achieved: o.achieved, clientId: clientId(o.clientId),
+    }];
+  },
+  completeReminder: (a) => {
+    arity(a, 3, 4);
+    if (typeof a[1] !== 'boolean') throw INVALID();
+    const out: unknown[] = [id(a[0]), a[1], num(a[2])];
+    if (a.length === 4 && a[3] !== undefined) out.push(num(a[3]));
+    return out;
+  },
+  listReminders: (a) => {
+    arity(a, 0);
+    return [];
+  },
+  openSessions: (a) => {
+    arity(a, 1);
+    return [clientId(a[0])];
+  },
+  openReminders: (a) => {
+    arity(a, 1);
+    return [clientId(a[0])];
+  },
+};
+
+function sha256(s: string): Buffer {
+  return createHash('sha256').update(s).digest();
+}
+
+function tokenOk(header: string | undefined, token: string): boolean {
+  const m = /^Bearer (.*)$/.exec(header ?? '');
+  const given = sha256(m ? m[1]! : '');
+  const ok = timingSafeEqual(given, sha256(token));
+  return ok && m !== null;
+}
+
+function readJson(req: IncomingMessage): Promise<unknown> {
+  const ct = (req.headers['content-type'] ?? '').split(';')[0]!.trim().toLowerCase();
+  if (ct !== 'application/json') return Promise.reject(new HttpError(415, { ok: false, error: 'unsupported media type' }));
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let done = false;
+    req.on('data', (c: Buffer) => {
+      if (done) return;
+      size += c.length;
+      if (size > MAX_BODY) {
+        done = true;
+        chunks.length = 0;
+        reject(new HttpError(413, { ok: false, error: 'payload too large' }, true));
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => {
+      if (done) return;
+      done = true;
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      } catch {
+        reject(new HttpError(400, { ok: false, error: 'invalid JSON' }));
+      }
+    });
+    req.on('error', () => {
+      if (!done) {
+        done = true;
+        reject(new HttpError(400, { ok: false, error: 'bad request' }));
+      }
+    });
+  });
+}
+
+export function createHttpServer(store: ServerStore, cfg: { token: string; port: number }): Server {
+  const server: Server = createServer((req, res) => {
+    handle(req, res).catch((e: unknown) => {
+      if (e instanceof HttpError) return send(res, e.status, e.body, e.closeConn, req);
+      console.error('Lisbon server internal error:', e instanceof Error ? e.message : 'unknown');
+      send(res, 500, { ok: false, error: 'internal error' });
+    });
+  });
+
+  function send(res: ServerResponse, status: number, body?: unknown, closeConn = false, req?: IncomingMessage): void {
+    if (res.headersSent) return;
+    if (body === undefined) {
+      res.writeHead(status, closeConn ? { connection: 'close' } : {});
+      res.end();
+    } else {
+      const text = JSON.stringify(body);
+      res.writeHead(status, {
+        'content-type': 'application/json',
+        'content-length': Buffer.byteLength(text),
+        'cache-control': 'no-store',
+        ...(closeConn ? { connection: 'close' } : {}),
+      });
+      res.end(text);
+    }
+    if (closeConn && req) res.once('finish', () => req.destroy());
+  }
+
+  async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const actual = (server.address() as AddressInfo | null)?.port ?? cfg.port;
+    const host = req.headers.host;
+    if (host !== `127.0.0.1:${actual}` && host !== `localhost:${actual}`) return send(res, 403);
+
+    const origin = req.headers.origin;
+    let allowed: string | null = null;
+    if (origin !== undefined) {
+      if (!origin.startsWith('chrome-extension://') && !origin.startsWith('moz-extension://')) return send(res, 403);
+      allowed = origin;
+      res.setHeader('access-control-allow-origin', origin);
+      res.setHeader('vary', 'Origin');
+    }
+
+    if (req.method === 'OPTIONS') {
+      if (!allowed) return send(res, 403);
+      res.setHeader('access-control-allow-headers', 'authorization, content-type');
+      res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS');
+      res.setHeader('access-control-max-age', '600');
+      return send(res, 204);
+    }
+
+    if (!tokenOk(req.headers.authorization, cfg.token)) return send(res, 401);
+
+    const path = (req.url ?? '').split('?')[0];
+    const method = req.method ?? '';
+    const only = (m: string): void => {
+      if (method !== m) throw new HttpError(405, { ok: false, error: 'method not allowed' });
+    };
+
+    switch (path) {
+      case '/health':
+        only('GET');
+        return send(res, 200, { ok: true, version: VERSION, dbPath: store.getDbPath() });
+      case '/config': {
+        if (method === 'GET') return send(res, 200, { dbPath: store.getDbPath() });
+        only('POST');
+        const body = await readJson(req);
+        if (!isObj(body) || typeof body.dbPath !== 'string' || body.dbPath.length === 0 || body.dbPath.length > MAX_STR) {
+          throw INVALID();
+        }
+        try {
+          await store.setDbPath(body.dbPath);
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : 'invalid path';
+          return send(res, 400, { ok: false, error: msg });
+        }
+        return send(res, 200, { ok: true, dbPath: store.getDbPath() });
+      }
+      case '/rpc': {
+        only('POST');
+        const body = await readJson(req);
+        if (!isObj(body) || typeof body.method !== 'string' || !Array.isArray(body.args)) throw INVALID();
+        if (!Object.hasOwn(validators, body.method)) {
+          throw new HttpError(400, { ok: false, error: 'unknown method' });
+        }
+        const args = validators[body.method]!(body.args as unknown[]);
+        const fn = (store as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>)[body.method]!;
+        const result = await fn.apply(store, args);
+        return send(res, 200, { ok: true, result: result === undefined ? null : result });
+      }
+      default:
+        throw new HttpError(404, { ok: false, error: 'not found' });
+    }
+  }
+
+  return server;
+}
