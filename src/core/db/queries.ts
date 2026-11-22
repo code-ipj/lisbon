@@ -41,8 +41,9 @@ export async function insertSession(db: Db, s: Omit<Session, 'id'>): Promise<num
   );
 }
 
+/** First close wins: an already-closed session is left untouched (no error). */
 export async function closeSession(db: Db, id: number, endTs: number): Promise<void> {
-  await db.exec('UPDATE sessions SET end_ts = ? WHERE id = ?', [endTs, id]);
+  await db.exec('UPDATE sessions SET end_ts = ? WHERE id = ? AND end_ts IS NULL', [endTs, id]);
 }
 
 /** Sessions overlapping the half-open range [from, to), including open sessions (null end_ts). */
@@ -69,10 +70,11 @@ export async function insertReminder(db: Db, r: Omit<Reminder, 'id'>): Promise<n
   );
 }
 
+/** First completion wins: an already-ended reminder is left untouched (no error). */
 export async function completeReminder(
   db: Db, id: number, achieved: boolean, focusedMs: number, endedTs: number = Date.now(),
 ): Promise<void> {
-  await db.exec('UPDATE reminders SET achieved = ?, focused_ms = ?, ended_ts = ? WHERE id = ?', [
+  await db.exec('UPDATE reminders SET achieved = ?, focused_ms = ?, ended_ts = ? WHERE id = ? AND ended_ts IS NULL', [
     achieved ? 1 : 0, focusedMs, endedTs, id,
   ]);
 }

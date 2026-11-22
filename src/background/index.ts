@@ -19,7 +19,7 @@ import { startReminder, type ActiveReminder, type ReminderAction } from '../core
 import { createRpcStore } from '../core/store/rpc-client';
 import { createBuffer, type BufferEntry } from '../core/store/buffer';
 import { chromeKv, getClientId, getConnection, watchSettingsChanges } from '../core/store/settings';
-import { recoverOwn } from './recover';
+import { addRecoveryPoint, isRecoveryPoint, processRecoveryPoints, type RecoveryPoint } from './recover';
 import { isBgRequest, type BgRequest, type BgResponse } from './api';
 import { createStartGuard } from './start-guard';
 import { restoreTabId, type TabLookup } from './restore';
@@ -34,13 +34,6 @@ const STORE_HB = 'lastHeartbeat';
 const STORE_REMINDER = 'activeReminder';
 const SESSION_MARK = 'browserSession';
 const STORE_RECOVERY = 'lisbon.pendingRecovery';
-const MAX_RECOVERY_POINTS = 50;
-
-/** One background life that ended without closing its rows: its last heartbeat and the next life's start. */
-interface RecoveryPoint {
-  hb: number;
-  before: number;
-}
 
 interface StoredReminder {
   id: number;
@@ -65,6 +58,8 @@ let tracker!: ReturnType<typeof createTracker>;
 let reminder: ActiveReminder | null = null;
 let reminderId = 0;
 let reminderTabId: number | null = null;
+// Reminder ids whose completion is being written; recovery must not close them as not achieved.
+const completing = new Set<number>();
 const startGuard = createStartGuard();
 let startError: string | null = null;
 // Tab ids seen in THIS browser session; ids persisted from an earlier session may be reused by other tabs.
@@ -116,10 +111,13 @@ async function applyActions(actions: ReminderAction[]): Promise<boolean> {
       reminder = null;
       reminderTabId = null;
       startGuard.release();
+      completing.add(id);
       try {
         await store.completeReminder(id, a.achieved, a.focusedMs, a.endedTs);
       } catch (e) {
         log('completeReminder failed', e);
+      } finally {
+        completing.delete(id);
       }
       await persistReminder(a.endedTs);
     }
@@ -165,9 +163,8 @@ async function start(): Promise<void> {
   // Recorded before seeding, carried out once the server answers (rows from this life are newer).
   try {
     const hb = ((await chrome.storage.local.get(STORE_HB))[STORE_HB] as number | undefined) ?? 0;
-    const points = await loadRecoveryPoints();
-    points.push({ hb, before: bootTs });
-    await chrome.storage.local.set({ [STORE_RECOVERY]: points.slice(-MAX_RECOVERY_POINTS) });
+    const points = addRecoveryPoint(await loadRecoveryPoints(), { hb, before: bootTs });
+    await chrome.storage.local.set({ [STORE_RECOVERY]: points });
   } catch (e) {
     log('recording recovery point failed', e);
   }
@@ -230,7 +227,7 @@ async function start(): Promise<void> {
 async function loadRecoveryPoints(): Promise<RecoveryPoint[]> {
   const raw = (await chrome.storage.local.get(STORE_RECOVERY))[STORE_RECOVERY];
   if (!Array.isArray(raw)) return [];
-  return raw.filter((p): p is RecoveryPoint => !!p && typeof p.hb === 'number' && typeof p.before === 'number');
+  return raw.filter(isRecoveryPoint);
 }
 
 let recovering: Promise<void> | undefined;
@@ -238,24 +235,20 @@ let recovering: Promise<void> | undefined;
 function runRecovery(): Promise<void> {
   recovering ??= (async () => {
     try {
-      await store.flush();
-      // Rows still in the buffer are not on the server yet; reading now would miss them.
-      if (await store.hasPending()) return;
-      for (const p of await loadRecoveryPoints()) {
-        const keep: number[] = [];
-        if (reminder) {
-          keep.push(reminderId);
-          if (reminderId < 0) {
-            const real = await buffer.resolve(reminderId);
-            if (real !== undefined) keep.push(real);
-          }
-        }
-        await recoverOwn(store, clientId, p.hb, { now: Date.now(), before: p.before, keepReminderIds: keep });
-        const rest = (await loadRecoveryPoints()).filter((q) => !(q.hb === p.hb && q.before === p.before));
-        await chrome.storage.local.set({ [STORE_RECOVERY]: rest });
-      }
+      await processRecoveryPoints(await loadRecoveryPoints(), {
+        store,
+        clientId,
+        now: Date.now,
+        keepReminderIds: () => [...(reminder ? [reminderId] : []), ...completing],
+        resolve: (t) => buffer.resolve(t),
+        markDone: async (p) => {
+          const rest = (await loadRecoveryPoints()).filter((q) => !(q.hb === p.hb && q.before === p.before));
+          await chrome.storage.local.set({ [STORE_RECOVERY]: rest });
+        },
+        onError: (e) => log('recovery postponed', e instanceof Error ? e.message : e),
+      });
     } catch (e) {
-      log('recovery postponed', e instanceof Error ? e.message : e);
+      log('recovery failed', e);
     } finally {
       recovering = undefined;
     }

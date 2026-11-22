@@ -73,6 +73,13 @@ describe('sessions', () => {
     ids.forEach((id, i) => expect(rows.find((r) => r.id === id)!.title).toBe(`t${i + 1}`));
   });
 
+  it('closeSession: first close wins, a later close neither overwrites nor throws', async () => {
+    const id = await insertSession(db, sess());
+    await closeSession(db, id, 250);
+    await expect(closeSession(db, id, 900)).resolves.toBeUndefined();
+    expect((await sessionsInRange(db, 0, 1000))[0].endTs).toBe(250);
+  });
+
   it('closeSession on a missing id does not throw', async () => {
     await expect(closeSession(db, 9999, 5)).resolves.toBeUndefined();
   });
@@ -112,6 +119,13 @@ describe('reminders', () => {
     const byId = Object.fromEntries((await listReminders(db)).map((r) => [r.id, r]));
     expect(byId[a]).toMatchObject({ achieved: true, focusedMs: 1200, endedTs: 99 });
     expect(byId[b]).toMatchObject({ achieved: false, focusedMs: 300, endedTs: 98 });
+  });
+
+  it('completeReminder: first completion wins (achieved is not overwritten by a later orphan close)', async () => {
+    const a = await insertReminder(db, rem());
+    await completeReminder(db, a, true, 1200, 99);
+    await expect(completeReminder(db, a, false, 40, 500)).resolves.toBeUndefined();
+    expect((await listReminders(db))[0]).toMatchObject({ achieved: true, focusedMs: 1200, endedTs: 99 });
   });
 });
 

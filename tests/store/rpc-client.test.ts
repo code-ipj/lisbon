@@ -593,6 +593,15 @@ describe('rpc store: idempotency and races', () => {
     expect(await store.status()).toBe('unauthorized');
   });
 
+  it('status() gives up on a hung /health probe and reports unreachable', async () => {
+    const hung: typeof fetch = (_input, init) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new DOMException('timed out', 'TimeoutError')));
+      });
+    const store = createRpcStore({ getSettings: async () => settings, fetch: hung, buffer: createBuffer(mem()), probeTimeoutMs: 20 });
+    expect(await store.status()).toBe('unreachable');
+  });
+
   it('settingsChanged clears unconfigured and flushes', async () => {
     const srv = fakeServer();
     const cur = { ...settings, token: '' };

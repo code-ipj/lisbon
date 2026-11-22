@@ -30,6 +30,8 @@ export interface RpcStoreOptions {
   sleep?: (ms: number) => Promise<void>;
   /** Called when a buffered entry is discarded (poison, orphan, cap). Never receives the token. */
   onDrop?: (entry: BufferEntry, reason: string) => void;
+  /** Timeout for the /health probe behind status() (default 3000 ms). */
+  probeTimeoutMs?: number;
 }
 
 export type RpcStore = Store & {
@@ -46,6 +48,7 @@ const BACKOFF_START = 1000;
 const BACKOFF_MAX = 60_000;
 const REQUEST_TIMEOUT_MS = 10_000;
 const STATUS_TTL_MS = 30_000;
+const PROBE_TIMEOUT_MS = 3000;
 const MAX_TITLE = 4096;
 
 type Outcome =
@@ -295,7 +298,10 @@ export function createRpcStore(opts: RpcStoreOptions): RpcStore {
     const c = await conn();
     if (!c) return 'unconfigured';
     try {
-      const res = await doFetch(`${c.base}/health`, { headers: { Authorization: `Bearer ${c.token}` } });
+      const res = await doFetch(`${c.base}/health`, {
+        headers: { Authorization: `Bearer ${c.token}` },
+        signal: AbortSignal.timeout(opts.probeTimeoutMs ?? PROBE_TIMEOUT_MS),
+      });
       st.v = res.status === 401 || res.status === 403 ? 'unauthorized' : res.ok ? 'ok' : 'unreachable';
     } catch {
       st.v = 'unreachable';
