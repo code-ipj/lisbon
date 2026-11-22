@@ -3,6 +3,33 @@
 All notable changes to Lisbon are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] - 2026-11-22
+
+Shared storage through a local server; Firefox works.
+
+### Added
+- `lisbon-server`, a local Node.js (22+) server that owns the database file (native Turso `@tursodatabase/database` 0.8.4) and is the single writer for every browser. Commands: `serve`, `token`, `path`, `install-service` (systemd user unit on Linux, launchd agent on macOS; prints the commands and runs them only with `--enable`; keeps timestamped backups) and `uninstall-service` (dry run unless `--apply`). Built with `npm run build:server`.
+- Security for the server: binds `127.0.0.1` only; bearer token (32 random bytes, `config.json` mode 0600, constant-time compare); `Host` and `Origin` checks (extension origins only); a fixed list of typed RPC methods with validated arguments instead of SQL; body size and request time limits.
+- Extension settings page: server URL and token, connection test, current database file, and changing the database file (the old file is never moved or deleted). A custom port asks for the host permission at runtime.
+- Connection banners in the popup, dashboard and settings pages for "server not running", "token rejected" and server errors.
+- Offline buffer: while the server is unreachable, writes are kept in `chrome.storage.local` (capped at 5000 entries and about 4 MB, oldest dropped) and replayed when it returns. Inserts carry a request id, so a replay after a lost response never creates a duplicate.
+- A per-browser `client_id` on sessions and reminders. Crash recovery and orphan-reminder cleanup only touch the starting browser's own rows, so starting Chrome no longer closes Firefox's live session (and the reverse).
+- One-time import of the Lisbon 0.1 in-browser database (Chrome, from Settings), with an explicit, separate option to delete the old copy afterwards. Reads the old OPFS files (`lisbon.db` and `lisbon.db-wal`) with a small read-only SQLite reader, including data that was never checkpointed out of the WAL; importing twice adds nothing.
+- `docs/SMOKE-shared.md`: Chrome and Firefox smoke test against the server.
+
+### Changed
+- Both extensions store data only through the server. The Chrome offscreen document, the in-browser Turso WASM engine (`@tursodatabase/database-wasm`) and the `offscreen` permission and `wasm-unsafe-eval` CSP are gone.
+- Host permissions are limited to `http://127.0.0.1:27183/*`; other local ports are optional permissions.
+- Version 0.2.0 for the server and both extensions (the Firefox manifest still said 0.1.0).
+
+### Fixed
+- Firefox: the extension now works. It could not open the in-browser database (no shared WebAssembly memory in extension pages); it now uses the same server code path as Chrome.
+
+### Known issues
+- The dashboard merges all browsers; there is no per-browser filter.
+- A page whose title changes while it is focused is counted as two visits of the same link (time is unaffected).
+- Firefox builds are unsigned: install as a temporary add-on, or use an edition that accepts unsigned add-ons.
+
 ## [0.1.1] - 2026-11-22
 
 ### Fixed

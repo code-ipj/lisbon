@@ -2,7 +2,7 @@
 
 A browser extension that tracks how long you spend on each tab and domain, and nudges you with attention reminders. All data stays on your machine.
 
-Status: Chrome (Chromium, Manifest V3) works. Firefox is blocked, see below.
+Status: Chrome (Chromium, Manifest V3) and Firefox (128+) both work. Since 0.2.0 both browsers store their history through a small local server (`lisbon-server`), so one database file holds the history of every browser on the machine.
 
 ## Features
 
@@ -16,14 +16,86 @@ Status: Chrome (Chromium, Manifest V3) works. Firefox is blocked, see below.
 - Toolbar popup to start and cancel a reminder.
 - Crash and restart recovery: sessions left open are closed at the last saved heartbeat; an active reminder is restored.
 
-## Install (Chrome)
+## Install
 
-```
+Lisbon has two parts: the local server, which owns the database file, and the extension, one per browser. Both are built from this repository.
+
+### 1. The server
+
+Needs Node.js 22 or newer.
+
+```sh
 npm ci
+npm run build:server                          # bundles to dist/server/lisbon-server.mjs
+node dist/server/lisbon-server.mjs serve      # or: npm run server (builds, then serves)
+```
+
+In this README and in the extension, `lisbon-server` means `node /path/to/lisbon/dist/server/lisbon-server.mjs` (the bundle is executable, so you can also link it into your `PATH`). The bundle keeps `@tursodatabase/database` and its native platform packages external, so the repository's `node_modules` must stay next to `dist/`.
+
+| Command | What it does |
+|---|---|
+| `lisbon-server serve [--port N] [--config-dir DIR]` | Run the server in the foreground |
+| `lisbon-server token [--config-dir DIR]` | Print the access token to paste into the extension |
+| `lisbon-server path [--config-dir DIR]` | Print the database file path |
+| `lisbon-server install-service [--enable] [--port N] [--config-dir DIR]` | Install it as a user service (see below) |
+| `lisbon-server uninstall-service [--apply]` | Remove the user service (dry run without `--apply`) |
+
+Settings live in `config.json` in the config directory (default `~/.config/lisbon`): `token`, `port`, `dbPath`.
+
+- Port: 27183 by default (a high, unprivileged port outside Linux's ephemeral range). Change it with `--port N` or `port` in `config.json`, and use the same port in the extension settings.
+- Database file: `~/.local/share/lisbon/lisbon.db` on Linux, `~/Library/Application Support/Lisbon/lisbon.db` on macOS. With a non-default `--config-dir`, the default is `lisbon.db` inside that directory. Change it from the extension settings (see below) or with `dbPath` (absolute path) in `config.json`.
+
+### 2. The extension
+
+Chrome or Chromium:
+
+```sh
 npm run build:chrome
 ```
 
-Then open `chrome://extensions`, enable Developer mode, choose "Load unpacked" and select `dist/chrome`. Incognito windows are never tracked.
+Open `chrome://extensions`, turn on Developer mode, choose "Load unpacked" and select `dist/chrome`.
+
+Firefox (128 or newer):
+
+```sh
+npm run build:firefox
+```
+
+Open `about:debugging#/runtime/this-firefox`, choose "Load Temporary Add-on…" and select `dist/firefox/manifest.json`. A temporary add-on is removed when Firefox quits. The build is not signed, so a permanent install needs a Firefox edition that accepts unsigned add-ons (Developer Edition, Nightly or ESR with `xpinstall.signatures.required` set to `false`) or your own signing.
+
+Incognito and private windows are never tracked.
+
+### 3. Connect them
+
+Open the extension's settings (the "Settings" link on the dashboard, or the extension's options page). Run `lisbon-server token`, paste the output into Token, and choose Save. The page then shows "Connected to Lisbon server" and the current database file. Do this once in each browser.
+
+If you run the server on another port, enter that URL (for example `http://127.0.0.1:27190`) before saving. The browser then asks for permission to reach it: accept the prompt, or the settings are not saved. Firefox asks for all ports of `127.0.0.1` at once, because its permission patterns cannot name a port.
+
+When the server is not running or the token is wrong, the popup, dashboard and settings pages show a banner saying what to do. Tracking continues while the server is down: events are kept in the browser (up to 5000 entries, about 4 MB, oldest dropped first) and sent when the server is back.
+
+### Change the database file
+
+In Settings, under "Database file", enter an absolute path ending in `.db` in a folder that exists, choose Change, and confirm. The server opens the file (creating it if needed) and records everything there from then on. The old file is never moved, copied or deleted; its history shows again if you switch back to it. To back up or copy a database, stop the server first and copy the `.db` file together with its `.db-wal` file: recent data may live only in the WAL. The server refuses a path that is not absolute, whose folder does not exist or is not writable, or that points at an existing file that is not a SQLite/Turso database.
+
+### Run the server as a service
+
+```sh
+lisbon-server install-service [--enable] [--port N] [--config-dir DIR]
+lisbon-server uninstall-service [--apply]
+```
+
+`install-service` writes `~/.config/systemd/user/lisbon.service` (Linux) or `~/Library/LaunchAgents/ch.lisbon.server.plist` (macOS) and prints the exact commands to enable it (`systemctl --user daemon-reload && systemctl --user enable --now lisbon.service`, or `launchctl bootstrap gui/$UID <plist>`). It only runs them when you pass `--enable`. Re-running it with unchanged settings changes nothing; if the file changes, the old one is kept as `<file>.bak.<UTC timestamp>`. `uninstall-service` without `--apply` is a dry run: it changes nothing and prints the ordered commands (stop and disable, remove the file, reload). With `--apply` it runs them. Other platforms (Windows) are not supported by these commands: start the server yourself, for example from a login script.
+
+A systemd user service runs only while you are logged in unless lingering is on: `loginctl enable-linger $USER`. Read its logs with `journalctl --user -u lisbon` (on macOS see the `logs` folder in the config directory). The service records the absolute path of the built file and of the Node binary: if you move the repository or switch Node versions, re-run `install-service`.
+
+### Upgrading from 0.1.x (Chrome)
+
+Lisbon 0.1 kept its history inside Chrome. To bring it over:
+
+1. Build 0.2.0 into the same folder you loaded before (`dist/chrome`), then choose Reload on the Lisbon card in `chrome://extensions`. An unpacked extension's identity, and so its old data, is tied to the folder: loading it from a different folder starts empty and cannot see the old data.
+2. Start the server and connect the extension (above).
+3. In Settings, under "Old data in this browser", choose "Import this browser's old data". Rows already on the server are skipped, so importing twice is safe. Sessions that were still open when Chrome last quit (no end time) are not imported; the result says how many.
+4. Afterwards you can delete the old copy with "Delete old data from this browser…". This cannot be undone, and is offered only after a successful import.
 
 ## Development
 
@@ -32,44 +104,24 @@ Then open `chrome://extensions`, enable Developer mode, choose "Load unpacked" a
 | `npm ci` | Install exact dependencies |
 | `npm test` | Unit tests (Vitest) |
 | `npm run typecheck` | `tsc --noEmit` |
-| `npm run build:chrome` | Build to `dist/chrome` |
-| `npm run build:server` | Bundle the local server to `dist/server/lisbon-server.mjs` |
-| `npm run build:firefox` | Build to `dist/firefox` (non-functional, see below) |
+| `npm run build:chrome` | Build the Chrome extension to `dist/chrome` |
+| `npm run build:firefox` | Build the Firefox extension to `dist/firefox` |
+| `npm run build:server` | Bundle the server to `dist/server/lisbon-server.mjs` |
+| `npm run server` | Build the server, then run `serve` |
 
-Smoke-test notes and results are in `docs/SMOKE.md`; design and plan are in `docs/superpowers/`.
+The version lives in `package.json` (reported by the server's `/health`) and in `manifests/chrome.json` and `manifests/firefox.json`; change all three together. Smoke-test records: `docs/SMOKE.md` (0.1.x, Chrome only) and `docs/SMOKE-shared.md` (0.2.0, Chrome and Firefox with the server). Design and plans are in `docs/superpowers/`.
 
-## Server
+## Security
 
-An optional local server that stores Lisbon data in a Turso database file on your machine, so it can be shared outside a single browser profile. It is a plain Node.js program (Node 22 or newer) that listens on loopback only. Wiring the extension to it, including a settings page, is coming in 0.2.0; until then the server runs on its own.
+The server is the only thing that can read or write the history, so access to it is guarded:
 
-```sh
-npm ci
-npm run build:server                          # bundles to dist/server/lisbon-server.mjs
-node dist/server/lisbon-server.mjs serve      # or: npm run server (builds, then serves)
-node dist/server/lisbon-server.mjs token      # print the access token
-node dist/server/lisbon-server.mjs path       # print the database file path
-```
+- It listens on `127.0.0.1` only, never on other interfaces. There is no TLS because traffic never leaves the machine.
+- Every request needs the token: 32 random bytes (64 hex characters) generated on first start and stored in `config.json` with mode 0600. It is compared in constant time.
+- Requests whose `Host` is not `127.0.0.1:<port>` or `localhost:<port>` are refused (DNS rebinding), and so are requests from web pages: only `chrome-extension://` and `moz-extension://` origins are accepted.
+- There is no SQL over HTTP: the server accepts a fixed list of typed operations with validated arguments and a 1 MiB body limit.
+- The extension can reach only `http://127.0.0.1:27183` unless you grant another local port in Settings.
 
-The bundle keeps `@tursodatabase/database` and its native platform packages external, so the repo's `node_modules` must stay present next to `dist/`.
-
-Options for `serve`: `--port N` (1024-65535) and `--config-dir DIR`. Settings live in `config.json` inside the config directory (default `~/.config/lisbon`).
-
-- Default port: 27183, chosen as a high, unprivileged port that is unlikely to clash with common services. Change it with `--port N` or by editing `port` in `config.json`; the extension must use the same port.
-- Default database path: `~/.local/share/lisbon/lisbon.db` on Linux, `~/Library/Application Support/Lisbon/lisbon.db` on macOS. Change it with `dbPath` (absolute path) in `config.json`.
-- Security: the server binds to `127.0.0.1` only and every request needs the secret token (a 64-hex string generated on first start, stored in `config.json` with mode 0600). Anything that can read that file or reach the loopback port as your user can use the data; there is no TLS because traffic never leaves the machine.
-
-### Run as a service
-
-```sh
-node dist/server/lisbon-server.mjs install-service [--enable] [--port N] [--config-dir DIR]
-node dist/server/lisbon-server.mjs uninstall-service [--apply]
-```
-
-`install-service` writes `~/.config/systemd/user/lisbon.service` (Linux) or `~/Library/LaunchAgents/ch.lisbon.server.plist` (macOS), keeps any previous file as `.bak`, and prints the exact commands to enable it (`systemctl --user daemon-reload && systemctl --user enable --now lisbon.service`, or `launchctl bootstrap gui/$UID <plist>`). It only runs them when you pass `--enable`. `uninstall-service` without `--apply` is a dry run: it changes nothing and prints the ordered commands (stop and disable, remove the file, reload). With `--apply` it runs them. Other platforms are not supported by these commands: start the server manually.
-
-A systemd user service runs only while you are logged in unless lingering is on: `loginctl enable-linger $USER`. Read its logs with `journalctl --user -u lisbon` (on macOS see the `logs` folder in the config directory). Re-running `install-service` with unchanged settings changes nothing; if the file changes, the old one is kept as `<file>.bak.<UTC timestamp>`.
-
-The service records the absolute path of the built file and of the Node binary. If you move the repository, rebuild, or switch Node versions, re-run `install-service`.
+What this does not protect against: any program running as your user can read `config.json` (and the database file) and so use the server. Treat the token like a password. To change it, stop the server, replace `token` in `config.json` with 64 new hex characters (for example from `openssl rand -hex 32`), start the server again and paste the new token into each browser.
 
 ## Architecture
 
@@ -81,19 +133,14 @@ The service records the absolute path of the built file and of the Node binary. 
 
 ## Privacy
 
-Everything is stored locally in the browser's origin-private file system. Nothing is sent anywhere; the extension makes no network requests.
-
-## Firefox status: blocked
-
-`npm run build:firefox` emits an extension, but it cannot store data. Turso's WASM build needs shared WebAssembly memory (`SharedArrayBuffer`), which requires cross-origin isolation (COOP/COEP). Firefox extension pages cannot be isolated (the manifest keys are ignored), so opening the database fails with `DataCloneError: The WebAssembly.Memory object cannot be serialized`. The same bundle works in Firefox when served from `localhost` with COOP/COEP headers, so the library is fine; the extension environment is the problem.
-
-Decision: ship Chrome first, keep Turso only, no database swap.
-
-What would unblock it: a Turso WASM build that does not need shared memory (upstream), Firefox allowing cross-origin isolation for extension pages, or a different storage backend for Firefox (a deliberate change to the design).
+History is stored only in the database file on your machine (see "Change the database file"). The extension talks only to the Lisbon server on `127.0.0.1`; neither the extension nor the server sends anything anywhere else, and there is no telemetry.
 
 ## Known limitations
 
 - A cancelled reminder is shown as "Not achieved" in history (no separate cancelled state yet).
 - The dashboard has no previous-period navigation; ranges are always relative to now.
 - If the service worker is killed, up to about 30 s of tracked time can be lost (sessions are closed at the last heartbeat).
-- Not verified: real desktop notifications, idle/lock transitions, private windows, branded Google Chrome, and keyboard/contrast accessibility audits.
+- The dashboard merges all browsers; there is no per-browser filter.
+- When a page's title changes while you are on it (for example a title that arrives after the page is shown), the time is split into two visits of the same link. Totals are unaffected.
+- Reminders run per browser: a reminder started in Chrome does not see time spent in Firefox.
+- Not verified: real desktop notifications, idle/lock transitions, private windows, branded Google Chrome, a permanent (signed) Firefox install, the macOS launchd service, Windows, and keyboard/contrast accessibility audits.
