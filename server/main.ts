@@ -67,6 +67,8 @@ async function main(): Promise<void> {
     process.stderr.write('Usage: lisbon-server serve [--port N] [--config-dir DIR] | token | path | install-service [--enable] [--port N] [--config-dir DIR] | uninstall-service [--apply]\n');
     process.exit(1);
   }
+  // Everything the server creates (config, database, WAL) is private to the user.
+  process.umask(0o077);
   const cfg = await loadConfig(configDir, env);
   const port = flagPort ?? cfg.port;
   let store: Awaited<ReturnType<typeof createStore>>;

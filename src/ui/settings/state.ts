@@ -72,10 +72,11 @@ export function confirmText(from: string | null, to: string): { title: string; b
   return {
     title: 'Switch the database file?',
     body: [
-      `The server will open ${to}, creating it if it does not exist, and record everything there from now on.`,
+      `The server will open ${to}, creating it if it does not exist, and record everything there from now on. If the file exists, it must already be a Lisbon database; other databases are refused.`,
       from
-        ? `The current file ${from} is left untouched: nothing is moved, copied or deleted. Its history will not show in Lisbon until you switch back to it.`
-        : 'The current file is left untouched: nothing is moved, copied or deleted. Its history will not show in Lisbon until you switch back to it.',
+        ? `The current file ${from} stays where it is: nothing is moved, copied or deleted. Its history will not show in Lisbon until you switch back to it.`
+        : 'The current file stays where it is: nothing is moved, copied or deleted. Its history will not show in Lisbon until you switch back to it.',
+      'Visits and reminders still running are ended in the current file at the switch, and continue in the new one.',
     ],
   };
 }

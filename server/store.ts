@@ -1,4 +1,4 @@
-import { access, constants, lstat, mkdir, open, realpath, stat } from 'node:fs/promises';
+import { access, chmod, constants, lstat, mkdir, open, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, normalize, resolve } from 'node:path';
 import * as q from '../src/core/db/queries';
 import { dbId as readDbId, migrate } from '../src/core/db/schema';
@@ -77,6 +77,38 @@ async function validateNewPath(input: string): Promise<string> {
   return path;
 }
 
+/** History is private: the database file and its side files are readable by the owner only. */
+const FILE_MODE = 0o600;
+const DIR_MODE = 0o700;
+
+/** Creates the file 0600 if it does not exist yet, so it is never briefly world-readable. */
+async function precreate(path: string): Promise<void> {
+  const fh = await open(path, 'a', FILE_MODE);
+  await fh.close();
+}
+
+/** chmod 0600 the database and its -wal/-shm files (whichever exist). */
+async function restrict(path: string): Promise<void> {
+  for (const f of [path, `${path}-wal`, `${path}-shm`]) {
+    try {
+      await chmod(f, FILE_MODE);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+    }
+  }
+}
+
+/** Refuses a file that already holds tables but not Lisbon's (another application's database). */
+async function assertLisbonOrEmpty(db: NodeDb): Promise<void> {
+  const rows = await db.all<{ name: string }>(
+    "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+  );
+  const names = new Set(rows.map((r) => r.name));
+  if (names.size > 0 && !(names.has('sessions') && names.has('reminders'))) {
+    throw new Error('Existing file is not a Lisbon database (it has other tables); choose another file');
+  }
+}
+
 export async function createStore(opts: {
   configDir: string;
   /** Config env (platform, home, dbDefault); defaults to the process environment. */
@@ -90,9 +122,11 @@ export async function createStore(opts: {
   const cfg = await loadConfig(opts.configDir, opts.env);
   let dbPath = cfg.dbPath;
   const writeConfig = opts.writeConfig ?? saveConfig;
-  await mkdir(dirname(dbPath), { recursive: true });
+  await mkdir(dirname(dbPath), { recursive: true, mode: DIR_MODE });
+  await precreate(dbPath);
   let db: NodeDb = await openNodeDb(dbPath);
   await migrate(db);
+  await restrict(dbPath);
   let dbId = await readDbId(db);
 
   // Single promise queue: every operation, including path switches, runs one at a time.
@@ -134,10 +168,13 @@ export async function createStore(opts: {
         const target = await validateNewPath(path);
         if (target === dbPath) return;
         const current = await loadConfig(opts.configDir, opts.env); // throws ConfigError on a corrupt file: never rewrite it
+        await precreate(target);
         const next = await openNodeDb(target);
         let nextId: string;
         try {
+          await assertLisbonOrEmpty(next);
           await migrate(next);
+          await restrict(target);
           nextId = await readDbId(next);
           await writeConfig(opts.configDir, { ...current, dbPath: target });
         } catch (e) {

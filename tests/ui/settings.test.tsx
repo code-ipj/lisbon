@@ -166,7 +166,9 @@ describe('settings page', () => {
     expect(calls.some((c) => c.url.endsWith('/config'))).toBe(false); // nothing before confirming
     const dialog = q('[role=alertdialog]');
     expect(dialog.textContent).toContain('/data/new.db');
-    expect(dialog.textContent).toContain('/data/old.db is left untouched');
+    expect(dialog.textContent).toContain('/data/old.db stays where it is');
+    expect(dialog.textContent).toContain('still running are ended');
+    expect(dialog.textContent).toContain('must already be a Lisbon database');
     expect(dialog.textContent).toContain('nothing is moved, copied or deleted');
     expect(document.activeElement).toBe(btn('Switch database'));
 
