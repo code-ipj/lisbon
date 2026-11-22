@@ -23,7 +23,7 @@ import { addRecoveryPoint, isRecoveryPoint, processRecoveryPoints, type Recovery
 import { isBgRequest, type BgRequest, type BgResponse } from './api';
 import { createStartGuard } from './start-guard';
 import { restoreTabId, type TabLookup } from './restore';
-import { STORED_REMINDER_VERSION, needsNewRow, rehomeReminder, type StoredReminder } from './stored-reminder';
+import { STORED_REMINDER_VERSION, needsNewRow, rehomeReminder, shouldRehomeOnSwitch, type StoredReminder } from './stored-reminder';
 import { activationDecision, focusChangeDecision, reconcileDecision, type WinState } from './focus';
 
 const HEARTBEAT_ALARM = 'lisbon-heartbeat';
@@ -49,7 +49,11 @@ store.onDbChanged(() => {
     .then(async () => {
       if (startError) return;
       await tracker.split();
-      if (reminder) {
+      const rehome = await shouldRehomeOnSwitch(reminderId, {
+        pending: async (t) => (await buffer.list()).some((e) => e.tempId === t),
+        resolve: (t) => buffer.resolve(t),
+      });
+      if (reminder && rehome) {
         const now = Date.now();
         const old = reminderId;
         const s = await rehomeReminder(

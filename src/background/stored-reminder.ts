@@ -34,3 +34,17 @@ export async function rehomeReminder(
   });
   return { ...s, id, v: STORED_REMINDER_VERSION };
 }
+
+/**
+ * After a database switch, does the live reminder need a new row? A real id pointed into the old
+ * file: yes. A temp id whose insert is still queued, or that already resolved after the switch
+ * (the buffer forgets old-file mappings at the switch), names a row in the new file: no.
+ */
+export async function shouldRehomeOnSwitch(
+  id: number,
+  buffer: { pending(tempId: number): Promise<boolean>; resolve(tempId: number): Promise<number | undefined> },
+): Promise<boolean> {
+  if (id > 0) return true;
+  if (await buffer.pending(id)) return false;
+  return (await buffer.resolve(id)) === undefined;
+}
