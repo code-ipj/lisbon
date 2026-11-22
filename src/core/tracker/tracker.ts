@@ -10,9 +10,12 @@ export interface TrackerDeps {
   now: () => number;
   /** Max silence between events/heartbeats before the session is considered interrupted (sleep). */
   maxGapMs?: number;
+  /** Called when a store call fails; failures never block later events. */
+  onError?: (err: unknown) => void;
 }
 
 export interface TabInfo {
+  tabId: number;
   url: string;
   title: string;
   incognito: boolean;
@@ -47,19 +50,32 @@ export function createTracker(deps: TrackerDeps) {
   let focused = true;
   let idle = false;
   let open: Open | null = null;
+  let hw = Number.NEGATIVE_INFINITY; // high-water mark: the clock never goes backward
   let queue: Promise<void> = Promise.resolve();
 
-  // Serialise store calls so close never races ahead of its open.
-  const enqueue = (fn: () => Promise<void>): Promise<void> => {
-    queue = queue.then(fn);
-    return queue;
+  // Serialise all store calls (open and close) in call order. A failure is reported
+  // and isolated: `queue` itself never rejects, so later events still run.
+  const enqueue = <T>(fn: () => Promise<T>): Promise<T> => {
+    const run = queue.then(fn);
+    queue = run.then(
+      () => undefined,
+      (e) => {
+        try {
+          deps.onError?.(e);
+        } catch {
+          /* ignore */
+        }
+      },
+    );
+    run.catch(() => {}); // callers that never await it must not trigger unhandled rejections
+    return run;
   };
 
   function close(endTs: number): void {
     if (!open) return;
     const o = open;
     open = null;
-    const end = Math.max(endTs, o.startTs); // never negative
+    const end = Math.max(endTs, o.startTs, o.lastTs); // never negative, never overlaps
     void enqueue(async () => deps.store.closeSession(await o.id, end));
   }
 
@@ -79,13 +95,15 @@ export function createTracker(deps: TrackerDeps) {
     if (open && (!w || w.url !== open.url)) close(now);
     if (w && !open) {
       const startTs = now;
-      const p = deps.store.openSession({ url: w.url, domain: domainOf(w.url)!, title: w.title, startTs });
+      const p = enqueue(() =>
+        deps.store.openSession({ url: w.url, domain: domainOf(w.url)!, title: w.title, startTs }),
+      );
       open = { id: p, url: w.url, startTs, lastTs: now };
-      void enqueue(async () => void (await p));
     }
   }
 
-  const step = async (now: number, mutate: () => void): Promise<void> => {
+  const step = async (rawNow: number, mutate: () => void): Promise<void> => {
+    const now = (hw = Math.max(hw, rawNow));
     tick(now);
     mutate();
     sync(now);
@@ -100,7 +118,7 @@ export function createTracker(deps: TrackerDeps) {
       }),
     onUrlChanged: (t: TabInfo) =>
       step(deps.now(), () => {
-        tab = t;
+        if (tab && t.tabId === tab.tabId) tab = t; // ignore navigations of background tabs
       }),
     onIdleChange: (state: IdleState) =>
       step(deps.now(), () => {
@@ -115,7 +133,7 @@ export function createTracker(deps: TrackerDeps) {
     async recover(lastHeartbeat: number, openSessions: { id: number; startTs: number }[]): Promise<void> {
       for (const s of openSessions) {
         const end = Math.max(lastHeartbeat, s.startTs);
-        await enqueue(() => deps.store.closeSession(s.id, end));
+        await enqueue(() => deps.store.closeSession(s.id, end)).catch(() => {});
       }
     },
   };

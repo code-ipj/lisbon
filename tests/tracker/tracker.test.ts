@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { createTracker, domainOf, type TrackerStore } from '../../src/core/tracker/tracker';
 
-function setup(maxGapMs = 60_000) {
+function setup(maxGapMs = 60_000, storeOver: Partial<TrackerStore> = {}, errors: unknown[] = []) {
   const rows: { id: number; url: string; domain: string; title: string; startTs: number; endTs: number | null }[] = [];
   const store: TrackerStore = {
     async openSession(s) {
@@ -12,12 +12,13 @@ function setup(maxGapMs = 60_000) {
     async closeSession(id, endTs) {
       rows.find((r) => r.id === id)!.endTs = endTs;
     },
+    ...storeOver,
   };
   const clock = { t: 1000 };
-  const tracker = createTracker({ store, now: () => clock.t, maxGapMs });
+  const tracker = createTracker({ store, now: () => clock.t, maxGapMs, onError: (e) => errors.push(e) });
   return { rows, clock, tracker };
 }
-const tab = (url: string, extra: object = {}) => ({ url, title: 't', incognito: false, ...extra });
+const tab = (url: string, extra: object = {}) => ({ tabId: 1, url, title: 't', incognito: false, ...extra });
 
 describe('domainOf', () => {
   it('strips www and rejects untracked schemes', () => {
@@ -134,5 +135,106 @@ describe('tracker', () => {
       { id: 11, startTs: 9000 },
     ]);
     expect(rows.map((r) => r.endTs)).toEqual([7000, 9000]);
+  });
+
+  it('onUrlChanged ignores a tab that is not the active one', async () => {
+    const { rows, tracker } = setup();
+    await tracker.onTabActivated(tab('https://a.com/'));
+    await tracker.onUrlChanged(tab('https://other.com/', { tabId: 2 }));
+    expect(rows).toHaveLength(1);
+    expect(rows[0].endTs).toBeNull();
+  });
+
+  it('same-tab URL change to chrome: closes the session', async () => {
+    const { rows, clock, tracker } = setup();
+    await tracker.onTabActivated(tab('https://a.com/'));
+    clock.t = 3000;
+    await tracker.onUrlChanged(tab('chrome://settings'));
+    expect(rows.map((r) => r.endTs)).toEqual([3000]);
+  });
+
+  it('idle -> active with no focused tab opens nothing', async () => {
+    const { rows, tracker } = setup();
+    await tracker.onIdleChange('idle');
+    await tracker.onIdleChange('active');
+    expect(rows).toHaveLength(0);
+  });
+
+  it('switching away from an incognito tab opens the next one without error', async () => {
+    const { rows, clock, tracker } = setup();
+    await tracker.onTabActivated(tab('https://secret.com/', { incognito: true }));
+    clock.t = 2000;
+    await tracker.onTabActivated(tab('https://a.com/', { tabId: 2 }));
+    expect(rows.map((r) => [r.url, r.startTs, r.endTs])).toEqual([['https://a.com/', 2000, null]]);
+  });
+
+  it('blur while openSession is pending still closes with the right id', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const { rows, clock, tracker } = setup(60_000, {
+      async openSession(s) {
+        await gate;
+        rows.push({ id: 42, ...s, endTs: null });
+        return 42;
+      },
+    });
+    const p1 = tracker.onTabActivated(tab('https://a.com/'));
+    clock.t = 4000;
+    const p2 = tracker.onWindowBlur();
+    release();
+    await Promise.all([p1, p2]);
+    expect(rows).toEqual([{ id: 42, url: 'https://a.com/', domain: 'a.com', title: 't', startTs: 1000, endTs: 4000 }]);
+  });
+
+  it('close is always called before the next open on a switch', async () => {
+    const calls: string[] = [];
+    const { clock, tracker } = setup(60_000, {
+      async openSession(s) {
+        calls.push('open ' + s.url);
+        return calls.length;
+      },
+      async closeSession(id) {
+        calls.push('close ' + id);
+      },
+    });
+    await tracker.onTabActivated(tab('https://a.com/'));
+    clock.t = 2000;
+    await tracker.onTabActivated(tab('https://b.com/', { tabId: 2 }));
+    expect(calls).toEqual(['open https://a.com/', 'close 1', 'open https://b.com/']);
+  });
+
+  it('backward clock does not make sessions overlap', async () => {
+    const { rows, clock, tracker } = setup();
+    await tracker.onTabActivated(tab('https://a.com/'));
+    await tracker.heartbeat(5000);
+    clock.t = 2000;
+    await tracker.onTabActivated(tab('https://b.com/', { tabId: 2 }));
+    expect(rows[0].endTs).toBe(5000);
+    expect(rows[1].startTs).toBeGreaterThanOrEqual(5000);
+  });
+
+  it('a failing store call is reported and later events still work', async () => {
+    const errors: unknown[] = [];
+    let fail = true;
+    const { rows, clock, tracker } = setup(
+      60_000,
+      {
+        async closeSession() {
+          if (fail) {
+            fail = false;
+            throw new Error('boom');
+          }
+        },
+      },
+      errors,
+    );
+    await tracker.onTabActivated(tab('https://a.com/'));
+    clock.t = 2000;
+    await tracker.onTabActivated(tab('https://b.com/', { tabId: 2 })); // close(a) rejects
+    clock.t = 3000;
+    await expect(tracker.onWindowBlur()).resolves.toBeUndefined();
+    await tracker.onTabActivated(tab('https://c.com/', { tabId: 3 }));
+    expect(errors).toHaveLength(1);
+    expect(rows.map((r) => r.url)).toEqual(['https://a.com/', 'https://b.com/', 'https://c.com/']);
   });
 });
