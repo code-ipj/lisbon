@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { AWAY_PRESETS_MIN, startReminder } from '../../src/core/reminders/reminders';
 
 const MIN = 60_000;
-const base = { targetUrl: 'https://example.com/', goalMs: 60 * MIN, awayMs: 10 * MIN };
+const base = { targetUrl: 'https://example.com/', goalMs: 60 * MIN, awayMs: 10 * MIN, maxGapMs: Infinity };
 
 describe('presets and validation', () => {
   it('exports presets', () => expect(AWAY_PRESETS_MIN).toEqual([10, 30]));
@@ -97,6 +97,40 @@ describe('closeTarget', () => {
 });
 
 describe('clock safety', () => {
+  it('sleep gap (2h without alarms) is not credited and goal is not achieved', () => {
+    const r = startReminder({ ...base, maxGapMs: 90_000, goalMs: 60 * MIN, now: 0 });
+    expect(r.onAlarm(120 * MIN)).toEqual([]);
+    expect(r.focusedMs(120 * MIN)).toBe(0);
+    expect(r.closeTarget(120 * MIN)).toEqual([
+      { type: 'complete', achieved: false, focusedMs: 0, endedTs: 120 * MIN },
+    ]);
+  });
+  it('normal 60s ticks accrue fully with default maxGapMs', () => {
+    const { maxGapMs: _omit, ...noGap } = base;
+    const r = startReminder({ ...noGap, goalMs: 10 * MIN, now: 0 });
+    let acts: unknown[] = [];
+    for (let i = 1; i <= 10; i++) acts = r.onAlarm(i * MIN);
+    expect(acts).toEqual([
+      { type: 'notify', message: expect.any(String) },
+      { type: 'complete', achieved: true, focusedMs: 10 * MIN, endedTs: 10 * MIN },
+    ]);
+  });
+  it('backwards clock while focused leaves focusedMs unchanged', () => {
+    const r = startReminder({ ...base, now: 10 * MIN });
+    r.onAlarm(12 * MIN);
+    r.onFocusChange(true, 5 * MIN);
+    expect(r.focusedMs(5 * MIN)).toBe(2 * MIN);
+    expect(r.closeTarget(3 * MIN)).toEqual([
+      { type: 'complete', achieved: false, focusedMs: 2 * MIN, endedTs: 12 * MIN },
+    ]);
+  });
+  it('goal reached then focus lost before the alarm still completes achieved', () => {
+    const r = startReminder({ ...base, maxGapMs: 90_000, goalMs: 2 * MIN, now: 0 });
+    r.onAlarm(1 * MIN);
+    r.onFocusChange(false, 2 * MIN);
+    const acts = r.onAlarm(2 * MIN + 30_000);
+    expect(acts[1]).toEqual({ type: 'complete', achieved: true, focusedMs: 2 * MIN, endedTs: 2 * MIN + 30_000 });
+  });
   it('backwards clock never yields negative focusedMs', () => {
     const r = startReminder({ ...base, now: 10 * MIN });
     r.onFocusChange(false, 5 * MIN);

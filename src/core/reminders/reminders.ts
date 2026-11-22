@@ -14,6 +14,8 @@ export interface StartReminderOptions {
   now?: number;
   /** Whether the target is focused at start; defaults to true. */
   focused?: boolean;
+  /** Max observed gap credited as focus; larger gaps (sleep, clock jumps) are unobserved. Default 90000. */
+  maxGapMs?: number;
 }
 
 export interface ActiveReminder {
@@ -43,12 +45,13 @@ export function startReminder(opts: StartReminderOptions): ActiveReminder {
   let accumulated = 0;
   let last = createdTs; // monotonic: never moves backwards
   let nextAwayNotify = focused ? Infinity : createdTs + awayMs;
+  const maxGapMs = opts.maxGapMs ?? 90_000;
   let done = false;
 
   // Advance the monotonic clock, crediting focus time; returns effective now.
   function advance(now: number): number {
     const t = Math.max(now, last);
-    if (focused) accumulated += t - last;
+    if (focused && t - last <= maxGapMs) accumulated += t - last;
     last = t;
     return t;
   }
@@ -88,7 +91,8 @@ export function startReminder(opts: StartReminderOptions): ActiveReminder {
       return [complete(t, accumulated >= goalMs)];
     },
     focusedMs(now) {
-      return accumulated + (focused ? Math.max(0, now - last) : 0);
+      const d = Math.max(0, now - last);
+      return accumulated + (focused && d <= maxGapMs ? d : 0);
     },
     isDone: () => done,
   };
