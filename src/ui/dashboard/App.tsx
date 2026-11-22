@@ -68,6 +68,9 @@ export function App({
           setConn(e.status);
           setError(null);
         } else {
+          // The server answered (with an error): it is reachable and accepted the token, so no
+          // connection banner; show the error itself.
+          setConn(null);
           setError(String(e instanceof Error ? e.message : e));
         }
       } finally {

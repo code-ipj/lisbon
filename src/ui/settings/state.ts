@@ -53,17 +53,17 @@ export function healthNotice(r: HealthResult, url: string): Notice {
       return {
         tone: 'bad',
         title: `Cannot reach a Lisbon server at ${url}`,
-        body: r.detail
-          ? `The server answered with ${r.detail}. Check the URL and port.`
-          : `Is it running? Start it with ${SERVE_COMMAND}, and check that the port matches.`,
+        body: `Is it running? Start it with ${SERVE_COMMAND}, and check that the port matches.`,
       };
+    case 'bad-response':
+      return { tone: 'bad', title: `Unexpected answer from ${url}`, body: `${r.detail} Check the URL and port.` };
   }
 }
 
 export function pathNotice(r: PathChangeResult, url: string): Notice {
   if (r.ok) return { tone: 'ok', title: 'Database switched', body: `Lisbon now uses ${r.dbPath}.` };
   if (r.kind === 'rejected') return { tone: 'bad', title: 'The server refused this path', body: r.message };
-  const n = healthNotice(r.kind === 'unreachable' ? { kind: 'unreachable', detail: r.message } : { kind: r.kind }, url);
+  const n = healthNotice(r, url);
   return { ...n, title: `Database not changed. ${n.title}` };
 }
 

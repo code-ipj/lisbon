@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { getSettings, setSettings } from '../../core/store/settings';
 import { TOKEN_COMMAND } from '../ConnectionBanner';
-import { changeDbPath, checkHealth, type Conn } from '../data';
+import { changeDbPath, checkHealth, openDashboard, type Conn } from '../data';
 import { ThemeToggle } from '../ThemeToggle';
 import {
   DEFAULT_ORIGIN, checkForm, confirmText, healthNotice, pathNotice, permissionPattern,
@@ -15,6 +15,8 @@ export interface SettingsApi {
   requestOrigin: ((pattern: string) => Promise<boolean>) | null;
   fetch: typeof fetch;
   openDashboard(): void;
+  /** False on Firefox, which does not support ports in match patterns. */
+  portsInPatterns?: boolean;
 }
 
 export const chromeApi: SettingsApi = {
@@ -28,9 +30,8 @@ export const chromeApi: SettingsApi = {
       ? (pattern) => chrome.permissions.request({ origins: [pattern] })
       : null,
   fetch: (...a) => globalThis.fetch(...a),
-  openDashboard() {
-    void chrome.tabs.create({ url: chrome.runtime.getURL('dashboard.html') });
-  },
+  openDashboard,
+  portsInPatterns: __TARGET__ !== 'firefox',
 };
 
 function NoticeView({ n, id }: { n: Notice | null; id: string }) {
@@ -109,7 +110,7 @@ export function App({ api = chromeApi }: { api?: SettingsApi }) {
     setBusy('save');
     try {
       // Firefox only allows permissions.request directly from the user gesture: ask before any other await.
-      const pattern = permissionPattern(conn.url, __TARGET__ !== 'firefox');
+      const pattern = permissionPattern(conn.url, api.portsInPatterns ?? true);
       if (pattern && api.requestOrigin) {
         let granted = false;
         try {

@@ -2,7 +2,7 @@ import { useEffect, useState } from 'preact/hooks';
 import type { ReminderStatus } from '../../background/api';
 import type { ConnectionStatus } from '../../core/store/types';
 import { ConnectionBanner } from '../ConnectionBanner';
-import { backgroundStatus, openSettings, sendBg } from '../data';
+import { backgroundStatus, openDashboard, openSettings, sendBg } from '../data';
 import { formatDuration } from '../format';
 import { ThemeToggle } from '../ThemeToggle';
 import {
@@ -37,10 +37,8 @@ export const chromeApi: PopupApi = {
   async cancel() {
     await sendBg({ type: 'reminder:cancel' });
   },
-  openDashboard() {
-    // The options page is Settings; the dashboard is a normal extension page.
-    void chrome.tabs.create({ url: chrome.runtime.getURL('dashboard.html') });
-  },
+  // The options page is Settings; the dashboard is a normal extension page (focused if already open).
+  openDashboard,
   connection: backgroundStatus,
   openSettings,
 };

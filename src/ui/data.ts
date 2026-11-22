@@ -57,10 +57,20 @@ async function errorText(res: Response): Promise<string | undefined> {
   }
 }
 
+/** Sentence describing an unexpected (non-auth, non-400) HTTP answer, with the server's error text if any. */
+async function httpDetail(res: Response): Promise<string> {
+  const err = await errorText(res);
+  return `The server answered with HTTP ${res.status}${err ? ` (${err})` : ''}.`;
+}
+export const NOT_LISBON = 'The answer did not come from a Lisbon server.';
+
 export type HealthResult =
   | { kind: 'ok'; version: string; dbPath: string }
   | { kind: 'unauthorized' }
-  | { kind: 'unreachable'; detail?: string }
+  /** Network failure only: nothing answered. */
+  | { kind: 'unreachable' }
+  /** Something answered, but not as a working Lisbon server would. `detail` is a full sentence. */
+  | { kind: 'bad-response'; detail: string }
   | { kind: 'unconfigured' };
 
 /** `GET /health` with the given (possibly unsaved) url and token. Never throws. */
@@ -74,20 +84,21 @@ export async function checkHealth(conn: Conn, f: typeof fetch = globalThis.fetch
     return { kind: 'unreachable' };
   }
   if (res.status === 401 || res.status === 403) return { kind: 'unauthorized' };
-  if (!res.ok) return { kind: 'unreachable', detail: `unexpected response (HTTP ${res.status})` };
+  if (!res.ok) return { kind: 'bad-response', detail: await httpDetail(res) };
   try {
     const body = (await res.json()) as { ok?: unknown; version?: unknown; dbPath?: unknown };
     if (body?.ok !== true || typeof body.dbPath !== 'string') throw new Error('shape');
     return { kind: 'ok', version: typeof body.version === 'string' ? body.version : 'unknown', dbPath: body.dbPath };
   } catch {
-    return { kind: 'unreachable', detail: 'the answer was not from a Lisbon server' };
+    return { kind: 'bad-response', detail: NOT_LISBON };
   }
 }
 
 export type PathChangeResult =
   | { ok: true; dbPath: string }
   | { ok: false; kind: 'rejected'; message: string }
-  | { ok: false; kind: Exclude<HealthResult['kind'], 'ok'>; message?: string };
+  | { ok: false; kind: 'unauthorized' | 'unreachable' | 'unconfigured' }
+  | { ok: false; kind: 'bad-response'; detail: string };
 
 /** `POST /config {dbPath}`. A 400 carries the server's validation message. Never throws. */
 export async function changeDbPath(conn: Conn, dbPath: string, f: typeof fetch = globalThis.fetch): Promise<PathChangeResult> {
@@ -106,14 +117,14 @@ export async function changeDbPath(conn: Conn, dbPath: string, f: typeof fetch =
   }
   if (res.status === 401 || res.status === 403) return { ok: false, kind: 'unauthorized' };
   if (res.status === 400) return { ok: false, kind: 'rejected', message: (await errorText(res)) ?? 'The server rejected this path.' };
-  if (!res.ok) return { ok: false, kind: 'unreachable', message: `unexpected response (HTTP ${res.status})` };
+  if (!res.ok) return { ok: false, kind: 'bad-response', detail: await httpDetail(res) };
   try {
     const body = (await res.json()) as { ok?: unknown; dbPath?: unknown };
     if (body?.ok === true && typeof body.dbPath === 'string') return { ok: true, dbPath: body.dbPath };
   } catch {
     /* fall through */
   }
-  return { ok: false, kind: 'unreachable', message: 'the answer was not from a Lisbon server' };
+  return { ok: false, kind: 'bad-response', detail: NOT_LISBON };
 }
 
 export interface Reader {
@@ -122,8 +133,9 @@ export interface Reader {
 }
 
 /**
- * Read-only RPC client for the UI. Failures throw StoreUnavailableError with the connection
- * status so pages can show the right banner. No buffer, no clientId, no retries.
+ * Read-only RPC client for the UI. Connection problems (no settings, wrong token, nothing
+ * listening) throw StoreUnavailableError so pages can show the right banner; a server that
+ * answers with an error throws a plain Error carrying its detail. No buffer, no clientId, no retries.
  */
 export function createReader(opts: { getSettings: () => Promise<Conn>; fetch?: typeof fetch }): Reader {
   async function read<T>(method: string, args: unknown[]): Promise<T> {
@@ -142,17 +154,16 @@ export function createReader(opts: { getSettings: () => Promise<Conn>; fetch?: t
       throw new StoreUnavailableError('unreachable', 'Cannot reach the Lisbon server');
     }
     if (res.status === 401 || res.status === 403) throw new StoreUnavailableError('unauthorized', 'Server rejected the token');
+    // The server answered: these are server or protocol errors, not "server not running".
     if (res.status === 400) throw new Error(`Invalid request rejected by server: ${(await errorText(res)) ?? 'bad request'}`);
-    if (!res.ok) throw new StoreUnavailableError('unreachable', `Unexpected response from the server (HTTP ${res.status})`);
+    if (!res.ok) throw new Error(`Server error: ${await httpDetail(res)}`);
     let body: unknown;
     try {
       body = await res.json();
     } catch {
-      throw new StoreUnavailableError('unreachable', 'The answer was not from a Lisbon server');
+      throw new Error(NOT_LISBON);
     }
-    if (typeof body !== 'object' || body === null || (body as { ok?: unknown }).ok !== true) {
-      throw new StoreUnavailableError('unreachable', 'The answer was not from a Lisbon server');
-    }
+    if (typeof body !== 'object' || body === null || (body as { ok?: unknown }).ok !== true) throw new Error(NOT_LISBON);
     return (body as { result: T }).result;
   }
   return {
@@ -169,4 +180,39 @@ export function getReader(): Reader {
 
 export function openSettings(): void {
   void chrome.runtime.openOptionsPage();
+}
+
+export interface TabsApi {
+  query(q: chrome.tabs.QueryInfo): Promise<chrome.tabs.Tab[]>;
+  update(id: number, p: chrome.tabs.UpdateProperties): Promise<unknown>;
+  create(p: chrome.tabs.CreateProperties): Promise<unknown>;
+  focusWindow(windowId: number): Promise<unknown>;
+}
+
+const chromeTabs = (): TabsApi => ({
+  query: (q) => chrome.tabs.query(q),
+  update: (id, p) => chrome.tabs.update(id, p),
+  create: (p) => chrome.tabs.create(p),
+  focusWindow: (w) => chrome.windows.update(w, { focused: true }),
+});
+
+/** Focus an already open tab showing `url` (query/hash ignored), else open a new one. */
+export async function openOrFocus(url: string, api: TabsApi = chromeTabs()): Promise<void> {
+  const same = (u?: string) => !!u && (u === url || u.startsWith(`${url}?`) || u.startsWith(`${url}#`));
+  let existing: chrome.tabs.Tab | undefined;
+  try {
+    existing = (await api.query({})).find((t) => t.id !== undefined && same(t.url));
+  } catch {
+    existing = undefined;
+  }
+  if (existing?.id !== undefined) {
+    await api.update(existing.id, { active: true });
+    if (existing.windowId !== undefined) await api.focusWindow(existing.windowId).catch(() => undefined);
+    return;
+  }
+  await api.create({ url });
+}
+
+export function openDashboard(): void {
+  void openOrFocus(chrome.runtime.getURL('dashboard.html'));
 }

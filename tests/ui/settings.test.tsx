@@ -10,8 +10,8 @@ import { App as Settings, type SettingsApi } from '../../src/ui/settings/App';
 import { App as Dashboard } from '../../src/ui/dashboard/App';
 import { App as Popup, type PopupApi } from '../../src/ui/popup/App';
 import { ConnectionBanner } from '../../src/ui/ConnectionBanner';
-import { createReader } from '../../src/ui/data';
-import { permissionPattern } from '../../src/ui/settings/state';
+import { NOT_LISBON, createReader, getReader, openOrFocus, type TabsApi } from '../../src/ui/data';
+import { healthNotice, pathNotice, permissionPattern } from '../../src/ui/settings/state';
 import { StoreUnavailableError, type ConnectionStatus } from '../../src/core/store/types';
 
 const host = document.createElement('div');
@@ -287,5 +287,159 @@ describe('UI read client', () => {
     const r = createReader({ getSettings: async () => ({ url: 'http://example.com', token: TOKEN }), fetch: f as unknown as typeof fetch });
     await expect(r.listReminders()).rejects.toMatchObject({ status: 'unconfigured' });
     expect(f).not.toHaveBeenCalled();
+  });
+});
+
+describe('fix round 1', () => {
+  it('Firefox gesture: permissions.request is called synchronously from the submit, before any await', async () => {
+    const requestOrigin = vi.fn(async () => true);
+    const api = mkApi({ requestOrigin, portsInPatterns: false });
+    await mount(api);
+    await typeInto(q('#url'), 'http://127.0.0.1:28000');
+    await typeInto(q('#token'), TOKEN);
+    q<HTMLFormElement>('form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    expect(requestOrigin).toHaveBeenCalledWith('http://127.0.0.1/*'); // port-less: Firefox branch
+    expect(api.save).not.toHaveBeenCalled();
+    await flush();
+    expect(api.save).toHaveBeenCalled();
+  });
+
+  it('dashboard banner disappears once the store recovers', async () => {
+    let fail = true;
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      const load = vi.fn(async () => { if (fail) throw new StoreUnavailableError('unreachable'); return { sessions: [], reminders: [] }; });
+      await act(async () => { render(<Dashboard load={load} charts={false} openSettings={() => {}} />, host); });
+      await flush();
+      expect(host.querySelector('.banner[data-status=unreachable]')).not.toBeNull();
+      fail = false;
+      await act(async () => { vi.advanceTimersByTime(5_000); });
+      await flush();
+      expect(load).toHaveBeenCalledTimes(2);
+      expect(host.querySelector('.banner')).toBeNull();
+      expect(host.textContent).toContain('No activity recorded for this period yet.');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('dashboard: a server error after a connection problem shows the error, not a stale banner', async () => {
+    let n = 0;
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      const load = vi.fn(async () => {
+        n++;
+        if (n === 1) throw new StoreUnavailableError('unauthorized');
+        throw new Error('Server error: The server answered with HTTP 500 (internal error).');
+      });
+      await act(async () => { render(<Dashboard load={load} charts={false} openSettings={() => {}} />, host); });
+      await flush();
+      expect(host.querySelector('.banner[data-status=unauthorized]')).not.toBeNull();
+      await act(async () => { vi.advanceTimersByTime(5_000); });
+      await flush();
+      expect(host.querySelector('.banner')).toBeNull();
+      expect(q('[role=alert]').textContent).toBe('Could not load data: Server error: The server answered with HTTP 500 (internal error).');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  const reader = (route: Route) =>
+    createReader({ getSettings: async () => ({ url: 'http://127.0.0.1:27183', token: TOKEN }), fetch: fakeFetch(route) as unknown as typeof fetch });
+  const outcome = (route: Route) =>
+    reader(route).listReminders().then(
+      () => 'ok',
+      (e: unknown) => (e instanceof StoreUnavailableError ? `store:${e.status}` : `error:${(e as Error).message}`),
+    );
+
+  it('reader maps every failure: only network failures are unreachable', async () => {
+    expect(await outcome(() => new Response(null, { status: 403 }))).toBe('store:unauthorized');
+    expect(await outcome(() => { throw new TypeError('down'); })).toBe('store:unreachable');
+    expect(await outcome(() => json(500, { ok: false, error: 'internal error' })))
+      .toBe('error:Server error: The server answered with HTTP 500 (internal error).');
+    expect(await outcome(() => new Response('oops', { status: 502 }))).toBe('error:Server error: The server answered with HTTP 502.');
+    expect(await outcome(() => json(400, { ok: false, error: 'invalid arguments' })))
+      .toBe('error:Invalid request rejected by server: invalid arguments');
+    expect(await outcome(() => new Response('<html>', { status: 200 }))).toBe(`error:${NOT_LISBON}`);
+    expect(await outcome(() => json(200, { ok: false }))).toBe(`error:${NOT_LISBON}`);
+  });
+
+  it('getReader reads the saved settings and never creates a clientId', async () => {
+    const data: Record<string, unknown> = { 'lisbon.settings': { url: 'http://127.0.0.1:27183', token: TOKEN } };
+    vi.stubGlobal('chrome', {
+      storage: { local: { get: async (k: string) => ({ [k]: data[k] }), set: async (o: Record<string, unknown>) => { Object.assign(data, o); } } },
+    });
+    const f = fakeFetch(() => json(200, { ok: true, result: [] }));
+    vi.stubGlobal('fetch', f);
+    try {
+      const r = getReader();
+      await r.listReminders();
+      await r.sessionsInRange(0, 1);
+      expect(f).toHaveBeenCalledTimes(2);
+      expect((f.mock.calls[0][1]!.headers as Record<string, string>).Authorization).toBe(`Bearer ${TOKEN}`);
+      expect('lisbon.clientId' in data).toBe(false);
+      expect(Object.keys(data)).toEqual(['lisbon.settings']);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('notice wording is grammatical for every outcome', () => {
+    const url = 'http://127.0.0.1:27183';
+    expect(healthNotice({ kind: 'bad-response', detail: NOT_LISBON }, url)).toEqual({
+      tone: 'bad', title: 'Unexpected answer from http://127.0.0.1:27183',
+      body: 'The answer did not come from a Lisbon server. Check the URL and port.',
+    });
+    expect(healthNotice({ kind: 'bad-response', detail: 'The server answered with HTTP 500 (internal error).' }, url).body)
+      .toBe('The server answered with HTTP 500 (internal error). Check the URL and port.');
+    expect(healthNotice({ kind: 'unreachable' }, url)).toEqual({
+      tone: 'bad', title: 'Cannot reach a Lisbon server at http://127.0.0.1:27183',
+      body: 'Is it running? Start it with lisbon-server serve, and check that the port matches.',
+    });
+    expect(healthNotice({ kind: 'unauthorized' }, url)).toEqual({
+      tone: 'bad', title: 'The server rejected this token', body: 'Run lisbon-server token and paste the output into the Token field.',
+    });
+    expect(pathNotice({ ok: false, kind: 'bad-response', detail: 'The server answered with HTTP 404.' }, url)).toEqual({
+      tone: 'bad', title: 'Database not changed. Unexpected answer from http://127.0.0.1:27183',
+      body: 'The server answered with HTTP 404. Check the URL and port.',
+    });
+    expect(pathNotice({ ok: false, kind: 'unreachable' }, url).title).toBe('Database not changed. Cannot reach a Lisbon server at http://127.0.0.1:27183');
+    expect(pathNotice({ ok: false, kind: 'rejected', message: 'File name must end in .db' }, url)).toEqual({
+      tone: 'bad', title: 'The server refused this path', body: 'File name must end in .db',
+    });
+  });
+
+  it('settings page: a 500 on /health shows the HTTP detail, not "start the server"', async () => {
+    await mount(mkApi({ fetch: fakeFetch(() => json(500, { ok: false, error: 'internal error' })) as unknown as typeof fetch }, { url: 'http://127.0.0.1:27183', token: TOKEN }));
+    const t = q('#conn-notice').textContent!;
+    expect(t).toContain('Unexpected answer from http://127.0.0.1:27183');
+    expect(t).toContain('The server answered with HTTP 500 (internal error).');
+    expect(t).not.toContain('lisbon-server serve');
+  });
+
+  describe('open dashboard', () => {
+    const DASH = 'chrome-extension://id/dashboard.html';
+    const mkTabs = (tabs: chrome.tabs.Tab[]) => ({
+      query: vi.fn(async () => tabs),
+      update: vi.fn(async () => undefined),
+      create: vi.fn(async () => undefined),
+      focusWindow: vi.fn(async () => undefined),
+    }) satisfies TabsApi;
+    const tab = (id: number, url: string, windowId = 7) => ({ id, url, windowId }) as chrome.tabs.Tab;
+
+    it('focuses an existing dashboard tab and its window', async () => {
+      const api = mkTabs([tab(1, 'https://a.com/'), tab(2, `${DASH}#x`, 9)]);
+      await openOrFocus(DASH, api);
+      expect(api.update).toHaveBeenCalledWith(2, { active: true });
+      expect(api.focusWindow).toHaveBeenCalledWith(9);
+      expect(api.create).not.toHaveBeenCalled();
+    });
+
+    it('opens a new tab when none is open (a similar prefix does not count)', async () => {
+      const api = mkTabs([tab(1, `${DASH}x.html`)]);
+      await openOrFocus(DASH, api);
+      expect(api.create).toHaveBeenCalledWith({ url: DASH });
+      expect(api.update).not.toHaveBeenCalled();
+    });
   });
 });
