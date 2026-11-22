@@ -1,0 +1,468 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createBuffer } from '../../src/core/store/buffer';
+import { createRpcStore } from '../../src/core/store/rpc-client';
+import { StoreUnavailableError, type KvStorage } from '../../src/core/store/types';
+
+const TOKEN = 'secrettoken123';
+const settings = { url: 'http://127.0.0.1:27183', token: TOKEN, clientId: 'c1' };
+
+function mem(): KvStorage {
+  const data = new Map<string, unknown>();
+  return {
+    async get(k) {
+      return data.get(k);
+    },
+    async set(k, v) {
+      data.set(k, structuredClone(v));
+    },
+  };
+}
+
+type Call = { method: string; args: unknown[]; headers: Record<string, string>; url: string };
+
+/** Programmable fake server. */
+function fakeServer() {
+  const calls: Call[] = [];
+  const state = {
+    mode: 'up' as 'up' | 'down' | '401' | '403' | '500' | '400',
+    nextId: 100,
+    failAfter: -1, // number of successful calls before going down
+    handler: undefined as undefined | ((c: Call) => unknown),
+  };
+  const fetchFn = (async (input: unknown, init?: RequestInit) => {
+    const headers = init?.headers as Record<string, string>;
+    const url = String(input);
+    const body = init?.body ? JSON.parse(String(init.body)) : {};
+    const call: Call = { method: body.method, args: body.args, headers, url };
+    if (state.failAfter === 0) {
+      state.mode = 'down';
+      state.failAfter = -1;
+    }
+    if (state.failAfter > 0) state.failAfter--;
+    const json = (status: number, b: unknown) =>
+      new Response(JSON.stringify(b), { status, headers: { 'content-type': 'application/json' } });
+    if (state.mode === 'down') throw new TypeError('fetch failed');
+    calls.push(call);
+    if (url.endsWith('/health')) {
+      if (state.mode === '401') return json(401, { ok: false, error: 'unauthorized' });
+      return json(200, { ok: true, version: '1', dbPath: '/x.db' });
+    }
+    if (state.mode === '401') return json(401, { ok: false, error: 'unauthorized' });
+    if (state.mode === '403') return json(403, { ok: false, error: 'forbidden' });
+    if (state.mode === '500') return json(500, { ok: false, error: 'boom' });
+    if (state.mode === '400') return json(400, { ok: false, error: 'invalid args' });
+    if (state.handler) return json(200, { ok: true, result: state.handler(call) });
+    const r = call.method.startsWith('insert') ? state.nextId++ : call.method.startsWith('close') || call.method.startsWith('complete') ? null : [];
+    return json(200, { ok: true, result: r });
+  }) as unknown as typeof fetch;
+  return { calls, state, fetch: fetchFn };
+}
+
+function setup(over: Partial<typeof settings> = {}, storage: KvStorage = mem()) {
+  const srv = fakeServer();
+  const onDrop = vi.fn();
+  const sleeps: number[] = [];
+  let release: (() => void)[] = [];
+  const sleep = (ms: number) => {
+    sleeps.push(ms);
+    return new Promise<void>((r) => release.push(r));
+  };
+  const cur = { ...settings, ...over };
+  const mk = (st = storage) =>
+    createRpcStore({
+      getSettings: async () => cur,
+      fetch: srv.fetch,
+      buffer: createBuffer(st, 5000, onDrop),
+      sleep,
+      onDrop,
+    });
+  const tick = async () => {
+    const r = release;
+    release = [];
+    r.forEach((f) => f());
+    for (let i = 0; i < 300; i++) await Promise.resolve();
+  };
+  const settle = async () => {
+    for (let i = 0; i < 300; i++) await Promise.resolve();
+  };
+  return { srv, store: mk(), mk, storage, onDrop, sleeps, tick, settle, cur };
+}
+
+const sess = { url: 'https://a', domain: 'a', title: 't', startTs: 1, endTs: null };
+const rem = { targetUrl: 'https://a', goalMs: 1, awayMs: 1, createdTs: 1, endedTs: null, focusedMs: 0, achieved: null };
+
+describe('rpc store: live path', () => {
+  it('sends auth + json headers, clientId from settings, returns the result', async () => {
+    const { srv, store } = setup();
+    const id = await store.insertSession(sess);
+    expect(id).toBe(100);
+    const c = srv.calls[0]!;
+    expect(c.url).toBe('http://127.0.0.1:27183/rpc');
+    expect(c.headers.Authorization).toBe(`Bearer ${TOKEN}`);
+    expect(c.headers['Content-Type']).toBe('application/json');
+    expect(c.method).toBe('insertSession');
+    expect((c.args[0] as { clientId: string }).clientId).toBe('c1');
+    expect(await store.status()).toBe('ok');
+  });
+
+  it('keeps a caller-provided clientId; insertReminder gets one too', async () => {
+    const { srv, store } = setup();
+    await store.insertSession({ ...sess, clientId: 'mine' });
+    await store.insertReminder(rem);
+    expect((srv.calls[0]!.args[0] as { clientId: string }).clientId).toBe('mine');
+    expect((srv.calls[1]!.args[0] as { clientId: string }).clientId).toBe('c1');
+  });
+
+  it('completeReminder omits the 4th arg when undefined and sends null when null', async () => {
+    const { srv, store } = setup();
+    await store.completeReminder(1, true, 50);
+    await store.completeReminder(2, false, 5, null as unknown as undefined);
+    await store.completeReminder(3, false, 5, 999);
+    expect(srv.calls[0]!.args).toEqual([1, true, 50]);
+    expect(srv.calls[1]!.args).toEqual([2, false, 5, null]);
+    expect(srv.calls[2]!.args).toEqual([3, false, 5, 999]);
+  });
+
+  it('reads pass through', async () => {
+    const { srv, store } = setup();
+    srv.state.handler = () => [{ id: 1 }];
+    expect(await store.sessionsInRange(1, 2)).toEqual([{ id: 1 }]);
+    expect(await store.openSessions('c1')).toEqual([{ id: 1 }]);
+    expect(srv.calls.map((c) => c.method)).toEqual(['sessionsInRange', 'openSessions']);
+  });
+});
+
+describe('rpc store: reads never buffer', () => {
+  it('unreachable -> StoreUnavailableError(status unreachable)', async () => {
+    const { srv, store } = setup();
+    srv.state.mode = 'down';
+    const e = await store.listReminders().catch((x) => x);
+    expect(e).toBeInstanceOf(StoreUnavailableError);
+    expect(e.status).toBe('unreachable');
+    expect(await store.status()).toBe('unreachable');
+  });
+
+  it('401 -> unauthorized', async () => {
+    const { srv, store } = setup();
+    srv.state.mode = '401';
+    const e = await store.openReminders('c1').catch((x) => x);
+    expect(e).toBeInstanceOf(StoreUnavailableError);
+    expect(e.status).toBe('unauthorized');
+    expect(await store.status()).toBe('unauthorized');
+  });
+
+  it('5xx on a read throws unreachable; nothing buffered', async () => {
+    const { srv, store, storage } = setup();
+    srv.state.mode = '500';
+    await expect(store.sessionsInRange(0, 1)).rejects.toMatchObject({ status: 'unreachable' });
+    expect(await createBuffer(storage).size()).toBe(0);
+  });
+
+  it('thrown errors never contain the token', async () => {
+    const { srv, store } = setup();
+    for (const m of ['down', '401', '500', '400'] as const) {
+      srv.state.mode = m;
+      const e = await store.listReminders().catch((x) => x);
+      expect(String(e.message)).not.toContain(TOKEN);
+      expect(String(e.stack)).not.toContain(TOKEN);
+    }
+  });
+});
+
+describe('rpc store: writes buffer', () => {
+  it('network error buffers, resolves with negative temp ids, ids unique and persisted', async () => {
+    const { srv, store, mk, storage } = setup();
+    srv.state.mode = 'down';
+    const a = await store.insertSession(sess);
+    const b = await store.insertReminder(rem);
+    expect(a).toBeLessThan(0);
+    expect(b).toBeLessThan(0);
+    expect(a).not.toBe(b);
+    await store.closeSession(a, 5);
+    await store.completeReminder(b, true, 3);
+    expect(await createBuffer(storage).size()).toBe(4);
+    const c = await mk().insertSession(sess);
+    expect(c).toBeLessThan(0);
+    expect([a, b]).not.toContain(c);
+  });
+
+  it('5xx buffers', async () => {
+    const { srv, store, storage } = setup();
+    srv.state.mode = '500';
+    await store.closeSession(1, 2);
+    expect(await createBuffer(storage).size()).toBe(1);
+    expect(await store.status()).toBe('unreachable');
+  });
+
+  it('401 and 403 buffer and status reports unauthorized', async () => {
+    for (const m of ['401', '403'] as const) {
+      const { srv, store, storage } = setup();
+      srv.state.mode = m;
+      await expect(store.closeSession(1, 2)).resolves.toBeUndefined();
+      expect(await createBuffer(storage).size()).toBe(1);
+      expect(await store.status()).toBe('unauthorized');
+    }
+  });
+
+  it('400 is not buffered and rejects', async () => {
+    const { srv, store, storage } = setup();
+    srv.state.mode = '400';
+    await expect(store.insertSession(sess)).rejects.toThrow(/invalid/i);
+    await expect(store.closeSession(1, 2)).rejects.toThrow();
+    expect(await createBuffer(storage).size()).toBe(0);
+  });
+
+  it('empty token: buffers, status unconfigured, fetch never called', async () => {
+    const { srv, store, storage } = setup({ token: '' });
+    const id = await store.insertSession(sess);
+    expect(id).toBeLessThan(0);
+    await store.flush();
+    expect(await store.status()).toBe('unconfigured');
+    expect(srv.calls.length).toBe(0);
+    expect(await createBuffer(storage).size()).toBe(1);
+    await expect(store.listReminders()).rejects.toMatchObject({ status: 'unconfigured' });
+  });
+
+  it('non-local url in settings is treated as unconfigured, no fetch', async () => {
+    const { srv, store } = setup({ url: 'http://evil.example' });
+    await store.closeSession(1, 1);
+    expect(srv.calls.length).toBe(0);
+    expect(await store.status()).toBe('unconfigured');
+  });
+});
+
+describe('rpc store: flush', () => {
+  it('replays in order with temp id mapping after reconnect, resolves status ok', async () => {
+    const { srv, store, storage, tick } = setup();
+    srv.state.mode = 'down';
+    const s = await store.insertSession(sess);
+    expect(s).toBe(-1);
+    await store.closeSession(-1, 50);
+    const r = await store.insertReminder(rem);
+    await store.completeReminder(r, true, 9);
+    srv.state.mode = 'up';
+    await tick();
+    await store.flush();
+    expect(srv.calls.map((c) => c.method)).toEqual(['insertSession', 'closeSession', 'insertReminder', 'completeReminder']);
+    expect(srv.calls[1]!.args).toEqual([100, 50]);
+    expect(srv.calls[3]!.args).toEqual([101, true, 9]);
+    expect(await createBuffer(storage).size()).toBe(0);
+    expect(await store.status()).toBe('ok');
+  });
+
+  it('a temp id held by the caller still resolves after the buffer drained', async () => {
+    const { srv, store } = setup();
+    srv.state.mode = 'down';
+    const t = await store.insertSession(sess);
+    srv.state.mode = 'up';
+    await store.flush();
+    srv.calls.length = 0;
+    await store.closeSession(t, 77);
+    expect(srv.calls[0]!.args).toEqual([100, 77]);
+  });
+
+  it('orphan temp id with no known insert is dropped and reported (live write)', async () => {
+    const { srv, store, onDrop } = setup();
+    await store.closeSession(-42, 1);
+    expect(srv.calls.length).toBe(0);
+    expect(onDrop).toHaveBeenCalledTimes(1);
+  });
+
+  it('removes an entry only after the server answered ok (nothing replayed twice across a restart mid-flush)', async () => {
+    const { srv, store, mk, storage, tick } = setup();
+    srv.state.mode = 'down';
+    await store.insertSession(sess); // -1
+    await store.closeSession(-1, 5);
+    await store.insertSession(sess); // -2
+    await store.closeSession(-2, 6);
+    srv.state.mode = 'up';
+    srv.state.failAfter = 2; // insert + close succeed, then down
+    await store.flush();
+    expect(srv.calls.map((c) => c.method)).toEqual(['insertSession', 'closeSession']);
+    expect(await createBuffer(storage).size()).toBe(2);
+    // "service worker restart": fresh instance, server back
+    srv.state.mode = 'up';
+    const store2 = mk();
+    await tick();
+    await store2.flush();
+    expect(srv.calls.map((c) => c.method)).toEqual(['insertSession', 'closeSession', 'insertSession', 'closeSession']);
+    expect(srv.calls[3]!.args).toEqual([101, 6]);
+    expect(await createBuffer(storage).size()).toBe(0);
+  });
+
+  it('mapping persisted: close(-1) after restart mid-flush uses the real id', async () => {
+    const { srv, store, mk } = setup();
+    srv.state.mode = 'down';
+    await store.insertSession(sess);
+    await store.closeSession(-1, 5);
+    srv.state.mode = 'up';
+    srv.state.failAfter = 1;
+    await store.flush();
+    srv.state.mode = 'up';
+    await mk().flush();
+    expect(srv.calls[1]!.args).toEqual([100, 5]);
+  });
+
+  it('concurrent flush calls share one run', async () => {
+    const { srv, store } = setup();
+    srv.state.mode = 'down';
+    await store.closeSession(1, 1);
+    await store.closeSession(2, 2);
+    srv.state.mode = 'up';
+    const [a, b] = [store.flush(), store.flush()];
+    await Promise.all([a, b]);
+    expect(srv.calls.length).toBe(2);
+    const p1 = store.flush();
+    const p2 = store.flush();
+    expect(p1).toBe(p2);
+    await p1;
+  });
+
+  it('stops at the first transient failure and keeps the rest', async () => {
+    const { srv, store, storage } = setup();
+    srv.state.mode = 'down';
+    await store.closeSession(1, 1);
+    await store.closeSession(2, 2);
+    await store.flush();
+    expect(srv.calls.length).toBe(0);
+    expect(await createBuffer(storage).size()).toBe(2);
+    expect(await store.status()).toBe('unreachable');
+  });
+
+  it('a 400 on replay drops that entry (onDrop) and continues', async () => {
+    const { srv, store, storage, onDrop } = setup();
+    srv.state.mode = 'down';
+    await store.closeSession(1, 1);
+    await store.closeSession(2, 2);
+    srv.state.mode = 'up';
+    srv.state.handler = (c) => {
+      if ((c.args[0] as number) === 1) throw new Error('unused');
+      return null;
+    };
+    // make first call a 400
+    const real = srv.fetch;
+    let n = 0;
+    const wrapped = (async (u: unknown, i?: RequestInit) => {
+      if (n++ === 0) return new Response(JSON.stringify({ ok: false, error: 'invalid args' }), { status: 400 });
+      return real(u as never, i);
+    }) as unknown as typeof fetch;
+    const { createRpcStore } = await import('../../src/core/store/rpc-client');
+    const s2 = createRpcStore({
+      getSettings: async () => settings,
+      fetch: wrapped,
+      buffer: createBuffer(storage, 5000, onDrop),
+      onDrop,
+      sleep: () => new Promise(() => {}),
+    });
+    await s2.flush();
+    expect(onDrop).toHaveBeenCalledTimes(1);
+    expect(await createBuffer(storage).size()).toBe(0);
+  });
+
+  it('orphan close (insert dropped by cap) is dropped on replay and reported', async () => {
+    const storage = mem();
+    const onDrop = vi.fn();
+    const srv = fakeServer();
+    const buffer = createBuffer(storage, 3, onDrop);
+    const { createRpcStore } = await import('../../src/core/store/rpc-client');
+    const store = createRpcStore({ getSettings: async () => settings, fetch: srv.fetch, buffer, onDrop, sleep: () => new Promise(() => {}) });
+    srv.state.mode = 'down';
+    await store.insertSession(sess); // -1, will be dropped
+    await store.closeSession(-1, 5);
+    await store.closeSession(10, 5);
+    await store.closeSession(11, 5); // pushes out insert
+    expect(onDrop).toHaveBeenCalledTimes(1);
+    srv.state.mode = 'up';
+    await store.flush();
+    expect(srv.calls.map((c) => c.args[0])).toEqual([10, 11]);
+    expect(onDrop).toHaveBeenCalledTimes(2); // orphan close reported
+  });
+});
+
+describe('rpc store: backoff and ordering', () => {
+  it('schedules backoff 1s doubling to a 60s cap, one timer at a time', async () => {
+    const { srv, store, sleeps, tick } = setup();
+    srv.state.mode = 'down';
+    await store.closeSession(1, 1); // buffers + schedules
+    for (let i = 0; i < 9; i++) await tick();
+    expect(sleeps.slice(0, 8)).toEqual([1000, 2000, 4000, 8000, 16000, 32000, 60000, 60000]);
+  });
+
+  it('backoff resets after success', async () => {
+    const { srv, store, sleeps, tick } = setup();
+    srv.state.mode = 'down';
+    await store.closeSession(1, 1);
+    await tick();
+    await tick();
+    srv.state.mode = 'up';
+    await tick();
+    srv.state.mode = 'down';
+    const before = sleeps.length;
+    await store.closeSession(2, 2);
+    expect(sleeps[0]).toBe(1000);
+    expect(sleeps.length).toBe(before + 1);
+    expect(sleeps[before]).toBe(1000);
+  });
+
+  it('timer-driven retry flushes once the server is back', async () => {
+    const { srv, store, storage, tick } = setup();
+    srv.state.mode = 'down';
+    await store.closeSession(1, 1);
+    srv.state.mode = 'up';
+    await tick();
+    expect(srv.calls.length).toBe(1);
+    expect(await createBuffer(storage).size()).toBe(0);
+  });
+
+  it('empty-token: no retry timer', async () => {
+    const { store, sleeps } = setup({ token: '' });
+    await store.closeSession(1, 1);
+    await store.flush();
+    expect(sleeps.length).toBe(0);
+  });
+
+  it('a live write while entries are pending is appended behind them and flush triggered', async () => {
+    const { srv, store, storage, settle } = setup();
+    srv.state.mode = 'down';
+    await store.closeSession(1, 1);
+    srv.state.mode = 'up';
+    const id = await store.insertSession(sess);
+    expect(id).toBeLessThan(0);
+    await settle();
+    expect(srv.calls.map((c) => c.method)).toEqual(['closeSession', 'insertSession']);
+    expect(await createBuffer(storage).size()).toBe(0);
+  });
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+beforeEach(() => {});
+
+describe('rpc store: default timer', () => {
+  it('uses real setTimeout backoff (fake timers), no tight loop while down', async () => {
+    vi.useFakeTimers();
+    const srv = fakeServer();
+    srv.state.mode = 'down';
+    let attempts = 0;
+    const f = (async (...a: unknown[]) => {
+      attempts++;
+      return (srv.fetch as unknown as (...x: unknown[]) => Promise<Response>)(...a);
+    }) as unknown as typeof fetch;
+    const store = createRpcStore({ getSettings: async () => settings, fetch: f, buffer: createBuffer(mem()) });
+    await store.closeSession(1, 1);
+    expect(attempts).toBe(1);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(attempts).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(attempts).toBe(2);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(attempts).toBe(3);
+    srv.state.mode = 'up';
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(attempts).toBe(4);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(attempts).toBe(4);
+    expect(await store.status()).toBe('ok');
+  });
+});

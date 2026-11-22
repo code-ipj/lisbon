@@ -11,3 +11,21 @@ export interface Store {
   openSessions(clientId: string): Promise<{ id: number; startTs: number }[]>;
   openReminders(clientId: string): Promise<Reminder[]>;
 }
+
+export type ConnectionStatus = 'ok' | 'unreachable' | 'unauthorized' | 'unconfigured';
+
+/** Thrown by reads when the shared store cannot be reached or refuses us. */
+export class StoreUnavailableError extends Error {
+  readonly status: ConnectionStatus;
+  constructor(status: ConnectionStatus, message?: string) {
+    super(message ?? `Store unavailable (${status})`);
+    this.name = 'StoreUnavailableError';
+    this.status = status;
+  }
+}
+
+/** Minimal async key/value storage (adapter over chrome.storage.local in production). */
+export interface KvStorage {
+  get(key: string): Promise<unknown>;
+  set(key: string, value: unknown): Promise<void>;
+}
