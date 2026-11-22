@@ -33,9 +33,41 @@ Then open `chrome://extensions`, enable Developer mode, choose "Load unpacked" a
 | `npm test` | Unit tests (Vitest) |
 | `npm run typecheck` | `tsc --noEmit` |
 | `npm run build:chrome` | Build to `dist/chrome` |
+| `npm run build:server` | Bundle the local server to `dist/server/lisbon-server.mjs` |
 | `npm run build:firefox` | Build to `dist/firefox` (non-functional, see below) |
 
 Smoke-test notes and results are in `docs/SMOKE.md`; design and plan are in `docs/superpowers/`.
+
+## Server
+
+An optional local server that stores Lisbon data in a Turso database file on your machine, so it can be shared outside a single browser profile. It is a plain Node.js program (Node 22 or newer) that listens on loopback only. Wiring the extension to it, including a settings page, is coming in 0.2.0; until then the server runs on its own.
+
+```sh
+npm ci
+npm run build:server                          # bundles to dist/server/lisbon-server.mjs
+node dist/server/lisbon-server.mjs serve      # or: npm run server (builds, then serves)
+node dist/server/lisbon-server.mjs token      # print the access token
+node dist/server/lisbon-server.mjs path       # print the database file path
+```
+
+The bundle keeps `@tursodatabase/database` and its native platform packages external, so the repo's `node_modules` must stay present next to `dist/`.
+
+Options for `serve`: `--port N` (1024-65535) and `--config-dir DIR`. Settings live in `config.json` inside the config directory (default `~/.config/lisbon`).
+
+- Default port: 27183, chosen as a high, unprivileged port that is unlikely to clash with common services. Change it with `--port N` or by editing `port` in `config.json`; the extension must use the same port.
+- Default database path: `~/.local/share/lisbon/lisbon.db` on Linux, `~/Library/Application Support/Lisbon/lisbon.db` on macOS. Change it with `dbPath` (absolute path) in `config.json`.
+- Security: the server binds to `127.0.0.1` only and every request needs the secret token (a 64-hex string generated on first start, stored in `config.json` with mode 0600). Anything that can read that file or reach the loopback port as your user can use the data; there is no TLS because traffic never leaves the machine.
+
+### Run as a service
+
+```sh
+node dist/server/lisbon-server.mjs install-service [--enable] [--port N] [--config-dir DIR]
+node dist/server/lisbon-server.mjs uninstall-service [--apply]
+```
+
+`install-service` writes `~/.config/systemd/user/lisbon.service` (Linux) or `~/Library/LaunchAgents/ch.lisbon.server.plist` (macOS), keeps any previous file as `.bak`, and prints the exact commands to enable it (`systemctl --user daemon-reload && systemctl --user enable --now lisbon.service`, or `launchctl bootstrap gui/$UID <plist>`). It only runs them when you pass `--enable`. `uninstall-service` removes the file and prints the disable commands; `--apply` runs them. Other platforms are not supported by these commands: start the server manually.
+
+The service records the absolute path of the built file and of the Node binary. If you move the repository, rebuild, or switch Node versions, re-run `install-service`.
 
 ## Architecture
 

@@ -1,12 +1,16 @@
 import { homedir } from 'node:os';
+import { resolve } from 'node:path';
 import { ConfigError, defaultConfigDir, loadConfig } from './config';
 import { createHttpServer } from './http';
+import { installService, uninstallService } from './service';
 import { createStore } from './store';
 
-function parseArgs(argv: string[]): { cmd: string; port?: number; configDir: string } {
+function parseArgs(argv: string[]): { cmd: string; port?: number; configDir: string; enable: boolean; apply: boolean } {
   const cmd = argv[0] ?? '';
   let port: number | undefined;
   let configDir = defaultConfigDir(process.platform, homedir());
+  let enable = false;
+  let apply = false;
   for (let i = 1; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--port') {
@@ -18,15 +22,30 @@ function parseArgs(argv: string[]): { cmd: string; port?: number; configDir: str
       const v = argv[++i];
       if (!v) throw new Error('--config-dir needs a directory');
       configDir = v;
+    } else if (a === '--enable' && cmd === 'install-service') {
+      enable = true;
+    } else if (a === '--apply' && cmd === 'uninstall-service') {
+      apply = true;
     } else {
       throw new Error(`Unknown argument: ${a}`);
     }
   }
-  return { cmd, port, configDir };
+  return { cmd, port, configDir, enable, apply };
 }
 
 async function main(): Promise<void> {
-  const { cmd, port: flagPort, configDir } = parseArgs(process.argv.slice(2));
+  const { cmd, port: flagPort, configDir, enable, apply } = parseArgs(process.argv.slice(2));
+  if (cmd === 'install-service') {
+    await installService({
+      home: homedir(), platform: process.platform, nodePath: process.execPath,
+      entry: resolve(process.argv[1] ?? ''), configDir: resolve(configDir), port: flagPort, enable,
+    });
+    return;
+  }
+  if (cmd === 'uninstall-service') {
+    await uninstallService({ home: homedir(), platform: process.platform, apply });
+    return;
+  }
   if (cmd === 'token') {
     process.stdout.write(`${(await loadConfig(configDir)).token}\n`);
     return;
@@ -36,7 +55,7 @@ async function main(): Promise<void> {
     return;
   }
   if (cmd !== 'serve') {
-    process.stderr.write('Usage: lisbon-server serve [--port N] [--config-dir DIR] | token | path\n');
+    process.stderr.write('Usage: lisbon-server serve [--port N] [--config-dir DIR] | token | path | install-service [--enable] [--port N] [--config-dir DIR] | uninstall-service [--apply]\n');
     process.exit(1);
   }
   const cfg = await loadConfig(configDir);

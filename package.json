@@ -7,7 +7,9 @@
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "build:chrome": "vite build --mode chrome",
-    "build:firefox": "vite build --mode firefox"
+    "build:firefox": "vite build --mode firefox",
+    "build:server": "node scripts/build-server.mjs",
+    "server": "npm run build:server && node dist/server/lisbon-server.mjs serve"
   },
   "dependencies": {
     "@tursodatabase/database": "0.8.4",
@@ -19,6 +21,7 @@
     "@preact/preset-vite": "2.10.6",
     "@types/chrome": "0.3.7",
     "@types/node": "26.6.6",
+    "esbuild": "0.28.2",
     "jsdom": "31.0.1",
     "typescript": "7.0.2",
     "vite": "8.3.8",
