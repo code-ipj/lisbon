@@ -144,4 +144,7 @@ History is stored only in the database file on your machine (see "Change the dat
 - The dashboard merges all browsers; there is no per-browser filter.
 - When a page's title changes while you are on it (for example a title that arrives after the page is shown), the time is split into two visits of the same link. Totals are unaffected.
 - Reminders run per browser: a reminder started in Chrome does not see time spent in Firefox.
+- After the database file is switched, each browser notices within about a minute (its next write or status check). Time on the current page in between is not counted in either file.
+- Rare races: switching while writes are buffered offline, or switching twice in quick succession, can leave a spurious "Not achieved" reminder or count a few seconds twice.
+- The server checks for another application's database only when you switch from Settings; a `dbPath` edited by hand in `config.json` is opened as is at startup.
 - Not verified: real desktop notifications, idle/lock transitions, private windows, branded Google Chrome, a permanent (signed) Firefox install, the macOS launchd service, Windows, and keyboard/contrast accessibility audits.

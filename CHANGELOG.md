@@ -35,6 +35,10 @@ Shared storage through a local server; Firefox works.
 - The dashboard merges all browsers; there is no per-browser filter.
 - A page whose title changes while it is focused is counted as two visits of the same link (time is unaffected).
 - Firefox builds are unsigned: install as a temporary add-on, or use an edition that accepts unsigned add-ons.
+- After a database switch each browser notices within about a minute; time on the current page in between is not counted.
+- Switching while writes are buffered, or twice in quick succession, can rarely leave a spurious failed reminder or a few seconds counted twice.
+- Server startup does not re-check a hand-edited `dbPath` for another application's database (only switches from Settings are checked).
+- On filesystems without Unix permissions (vfat, exFAT, CIFS) the database files cannot be made private; the server logs a warning and continues.
 
 ## [0.1.1] - 2026-11-22
 
