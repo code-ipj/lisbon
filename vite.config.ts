@@ -7,7 +7,6 @@ type Target = 'chrome' | 'firefox';
 
 // `vite build --mode chrome|firefox` emits a loadable extension to dist/<target>.
 // HTML pages live in src/pages so they land at the extension root (offscreen.html, popup.html, ...).
-// Task 7 replaces the popup/dashboard stubs.
 export default defineConfig(({ mode }) => {
   const target: Target | null = mode === 'chrome' || mode === 'firefox' ? mode : null;
   const root = resolve(import.meta.dirname, 'src/pages');
@@ -50,6 +49,6 @@ export default defineConfig(({ mode }) => {
           worker: { format: 'es' as const },
         }
       : {}),
-    test: { include: ['tests/**/*.test.ts'], root: import.meta.dirname },
+    test: { include: ['tests/**/*.test.{ts,tsx}'], root: import.meta.dirname },
   };
 });
