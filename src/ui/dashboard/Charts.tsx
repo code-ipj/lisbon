@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'preact/hooks';
 import uPlot from 'uplot';
 import 'uplot/dist/uPlot.min.css';
-import type { DomainRow, TimelineBucket } from '../../core/stats/stats';
+import type { TimelineBucket } from '../../core/stats/stats';
 import { msToHours } from '../format';
 
 const css = (name: string): string => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
@@ -42,10 +42,15 @@ function baseAxes(extra: uPlot.Axis = {}): uPlot.Axis {
   return { stroke: text, grid: { stroke: css('--chart-grid'), width: 1 }, ticks: { stroke: css('--chart-grid'), width: 1 }, ...extra };
 }
 
-export function DomainBarChart({ rows }: { rows: DomainRow[] }) {
+export interface BarItem { label: string; ms: number }
+
+/** Horizontal categories, hours on y. The chart only rebuilds when labels or rounded values change (no flicker on refresh). */
+export function BarChart({ items, ariaLabel }: { items: BarItem[]; ariaLabel: string }) {
   const el = useRef<HTMLDivElement>(null);
+  const signature = items.map((r) => `${r.label}\u0000${msToHours(r.ms)}`).join('\u0001');
   useThemeRedraw(() => {
-    if (!el.current || rows.length === 0) return;
+    if (!el.current || items.length === 0) return;
+    const rows = items;
     const width = Math.max(320, el.current.clientWidth || 600);
     const xs = rows.map((_, i) => i);
     const ys = rows.map((r) => msToHours(r.ms));
@@ -55,7 +60,7 @@ export function DomainBarChart({ rows }: { rows: DomainRow[] }) {
         width, height: 290, legend: { show: false }, cursor: { show: false },
         scales: { x: { time: false, range: [-0.6, rows.length - 0.4] }, y: { range: (_u, _min, max) => [0, max * 1.1 || 1] } },
         axes: [
-          baseAxes({ splits: () => xs, values: (_u, s) => s.map((i) => shorten(rows[i]?.domain ?? '')), gap: 6, rotate: -40, size: 90 }),
+          baseAxes({ splits: () => xs, values: (_u, s) => s.map((i) => shorten(rows[i]?.label ?? '')), gap: 6, rotate: -40, size: 90 }),
           baseAxes({ label: 'hours', labelFont: '12px system-ui', values: (_u, s) => s.map((v) => String(v)) }),
         ],
         series: [{}, { label: 'Hours', stroke: color, fill: color + 'cc', paths: uPlot.paths.bars!({ size: [0.6, 64] }), points: { show: false } }],
@@ -64,12 +69,13 @@ export function DomainBarChart({ rows }: { rows: DomainRow[] }) {
       el.current,
     );
     return () => plot.destroy();
-  }, [rows]);
-  return <div ref={el} class="chart" role="img" aria-label="Bar chart of hours per domain" />;
+  }, [signature]);
+  return <div ref={el} class="chart" role="img" aria-label={ariaLabel} />;
 }
 
 export function TimelineChart({ buckets, bucket }: { buckets: TimelineBucket[]; bucket: 'hour' | 'day' }) {
   const el = useRef<HTMLDivElement>(null);
+  const signature = `${bucket}:` + buckets.map((b) => `${b.start}:${Math.round(b.ms / 6000)}`).join(',');
   useThemeRedraw(() => {
     if (!el.current || buckets.length === 0) return;
     const width = Math.max(320, el.current.clientWidth || 600);
@@ -94,6 +100,6 @@ export function TimelineChart({ buckets, bucket }: { buckets: TimelineBucket[]; 
       el.current,
     );
     return () => plot.destroy();
-  }, [buckets, bucket]);
+  }, [signature]);
   return <div ref={el} class="chart" role="img" aria-label={`Timeline of minutes per ${bucket}`} />;
 }

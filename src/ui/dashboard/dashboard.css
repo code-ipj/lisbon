@@ -25,3 +25,13 @@ button.link { background: none; border: none; padding: 2px 4px; font-weight: 600
 .rem-main { min-width: 0; }
 .target { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
 th.right button { margin-right: -4px; }
+table.links th.link-cell { max-width: 0; width: 55%; }
+.link-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.link-url { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 400; }
+.nowrap { white-space: nowrap; }
+.top-actions .seg + .seg { margin-left: 0; }
+@media (max-width: 560px) {
+  table.links th.link-cell { width: auto; min-width: 130px; }
+  table.links td.nowrap { white-space: normal; min-width: 70px; }
+  table.links th, table.links td { padding: 6px 4px; }
+}

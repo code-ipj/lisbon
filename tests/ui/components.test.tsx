@@ -13,7 +13,7 @@ import type { Session } from '../../src/core/types';
 
 const host = document.createElement('div');
 document.body.append(host);
-afterEach(() => render(null, host));
+afterEach(() => { render(null, host); localStorage.clear(); });
 
 const flush = async () => { await act(async () => { await new Promise((r) => setTimeout(r, 0)); }); };
 const NOW = new Date(2026, 10, 18, 18).getTime();
@@ -82,6 +82,166 @@ describe('dashboard component', () => {
     await act(async () => { render(<Dashboard load={async () => { throw new Error('db down'); }} now={() => NOW} />, host); });
     await flush();
     expect(q('[role=alert]').textContent).toContain('db down');
+  });
+});
+
+const linkSess = (url: string, a: number, b: number | null, title = 'T'): Session => ({ url, domain: new URL(url).hostname, title, startTs: a, endTs: b });
+const modeBtn = (label: string) => [...host.querySelectorAll('[aria-label="View"] button')].find((b) => b.textContent === label)!;
+const linkRowsText = () => [...host.querySelectorAll('tbody tr')].map((tr) => tr.textContent);
+
+describe('dashboard: by-link view', () => {
+  const data = {
+    sessions: [
+      linkSess('https://a.com/x', at(9), at(10), 'Page X'),
+      linkSess('https://a.com/x#part', at(11), at(11, 30), 'Page X (later)'),
+      linkSess('https://a.com/y', at(12), at(12, 10), 'Page Y'),
+      linkSess('chrome-extension://abc/dashboard.html', at(13), at(13, 1), 'Own page'),
+    ],
+    reminders: [],
+  };
+  const mount = async (load: Loader = async () => data, now = () => NOW) => {
+    await act(async () => { render(<Dashboard load={load} now={now} charts={false} />, host); });
+    await flush();
+  };
+
+  it('is an accessible two-button toggle, By domain by default', async () => {
+    await mount();
+    const group = q('[aria-label="View"]');
+    expect(group.getAttribute('role')).toBe('group');
+    expect(modeBtn('By domain').getAttribute('aria-pressed')).toBe('true');
+    expect(modeBtn('By link').getAttribute('aria-pressed')).toBe('false');
+    expect(modeBtn('By link').tagName).toBe('BUTTON'); // focusable, Enter/Space operable
+    expect(host.textContent).toContain('Time per domain');
+  });
+
+  it('lists each link once (fragment merged) with title, short URL, time, visits, last visited', async () => {
+    await mount();
+    await click(modeBtn('By link'));
+    expect(modeBtn('By link').getAttribute('aria-pressed')).toBe('true');
+    expect(host.textContent).toContain('Time per link');
+    const rows = [...host.querySelectorAll('tbody tr')];
+    expect(rows).toHaveLength(3);
+    const first = rows[0];
+    expect(first.querySelector('th')!.textContent).toContain('Page X (later)');
+    expect(first.textContent).toContain('a.com/x');
+    expect(first.textContent).toContain('1h 30m');
+    expect(first.querySelectorAll('td')[1].textContent).toBe('2'); // visits
+    expect(first.querySelectorAll('td')[2].textContent).not.toBe('');
+    expect([...host.querySelectorAll('thead th')].map((t) => t.textContent!.replace(/[▲▼]/g, '').trim())).toEqual(['Page', 'Time', 'Visits', 'Last visited']);
+  });
+
+  it('http(s) URLs are links that open safely in a new tab with the full URL as tooltip; other schemes are plain text', async () => {
+    await mount();
+    await click(modeBtn('By link'));
+    const a = host.querySelector<HTMLAnchorElement>('tbody tr a')!;
+    expect(a.getAttribute('href')).toBe('https://a.com/x');
+    expect(a.getAttribute('rel')).toBe('noreferrer');
+    expect(a.getAttribute('target')).toBe('_blank');
+    expect(a.getAttribute('title')).toBe('https://a.com/x');
+    const links = [...host.querySelectorAll('tbody a')].map((x) => x.getAttribute('href'));
+    expect(links).toEqual(['https://a.com/x', 'https://a.com/y']);
+    expect(host.textContent).toContain('Own page'); // still listed
+  });
+
+  it('filter and sort apply to the link view; switching back restores the domain table', async () => {
+    await mount();
+    await click(modeBtn('By link'));
+    await typeInto(q<HTMLInputElement>('#filter'), 'page y');
+    expect(linkRowsText()).toHaveLength(1);
+    await typeInto(q<HTMLInputElement>('#filter'), '');
+    const titleTh = [...host.querySelectorAll('thead th')][0];
+    await click(titleTh.querySelector('button')!);
+    expect(titleTh.getAttribute('aria-sort')).toBe('ascending');
+    expect(host.querySelector('tbody tr th')!.textContent).toContain('Own page');
+    await click(modeBtn('By domain'));
+    expect(rowsText()).toEqual(['a.com', 'abc']);
+  });
+
+  it('remembers the chosen view for next time', async () => {
+    await mount();
+    await click(modeBtn('By link'));
+    await act(async () => { render(null, host); });
+    await mount();
+    expect(modeBtn('By link').getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('zero-length visits are listed with <1s', async () => {
+    const d = { sessions: [linkSess('https://z.com/', at(9), at(9), 'Z')], reminders: [] };
+    await mount(async () => d);
+    expect(host.querySelector('tbody tr')!.textContent).toContain('<1s');
+    await click(modeBtn('By link'));
+    expect(host.querySelector('tbody tr')!.textContent).toContain('<1s');
+  });
+});
+
+describe('dashboard: auto-refresh', () => {
+  const setVisibility = (v: 'visible' | 'hidden') => {
+    Object.defineProperty(document, 'visibilityState', { value: v, configurable: true });
+  };
+  afterEach(() => { vi.useRealTimers(); setVisibility('visible'); });
+  const advance = async (ms: number) => { await act(async () => { await vi.advanceTimersByTimeAsync(ms); }); };
+
+  it('reloads every 5 s while visible and shows a session that appeared after mount, keeping filter and sort', async () => {
+    vi.useFakeTimers();
+    let n = 0;
+    const load = vi.fn<Loader>(async () => ({
+      sessions: [linkSess('https://a.com/', at(9), at(10), 'A'), ...(n++ > 0 ? [linkSess('https://new.com/', at(11), at(11), 'N')] : [])],
+      reminders: [],
+    }));
+    await act(async () => { render(<Dashboard load={load} now={() => NOW} charts={false} />, host); });
+    await advance(0);
+    expect(rowsText()).toEqual(['a.com']);
+    await click([...host.querySelectorAll('thead th button')][0]); // sort by domain asc
+    await typeInto(q<HTMLInputElement>('#filter'), '.com');
+    await advance(5000);
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(rowsText()).toEqual(['a.com', 'new.com']);
+    expect(q<HTMLInputElement>('#filter').value).toBe('.com');
+    expect([...host.querySelectorAll('thead th')][0].getAttribute('aria-sort')).toBe('ascending');
+    expect(host.textContent).not.toContain('Loading');
+  });
+
+  it('does not poll while the page is hidden; becoming visible (or focus) refreshes at once', async () => {
+    vi.useFakeTimers();
+    const load = vi.fn<Loader>(async () => ({ sessions: [], reminders: [] }));
+    await act(async () => { render(<Dashboard load={load} now={() => NOW} charts={false} />, host); });
+    await advance(0);
+    expect(load).toHaveBeenCalledTimes(1);
+    setVisibility('hidden');
+    await advance(20_000);
+    expect(load).toHaveBeenCalledTimes(1);
+    setVisibility('visible');
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+    await advance(0);
+    expect(load).toHaveBeenCalledTimes(2);
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    await advance(0);
+    expect(load).toHaveBeenCalledTimes(3);
+  });
+
+  it('an open session grows with the clock between reloads (measured to now)', async () => {
+    vi.useFakeTimers();
+    let t = at(10);
+    const load = vi.fn<Loader>(async () => ({ sessions: [linkSess('https://a.com/', at(10), null, 'A')], reminders: [] }));
+    await act(async () => { render(<Dashboard load={load} now={() => t} charts={false} />, host); });
+    await advance(0);
+    expect(q('tbody tr').textContent).toContain('<1s');
+    t = at(10, 5);
+    await advance(5000);
+    expect(q('tbody tr').textContent).toContain('5m');
+  });
+
+  it('a slow reload never stacks: no new request while one is in flight', async () => {
+    vi.useFakeTimers();
+    let release!: () => void;
+    const load = vi.fn<Loader>(() => new Promise((r) => { release = () => r({ sessions: [], reminders: [] }); }));
+    await act(async () => { render(<Dashboard load={load} now={() => NOW} charts={false} />, host); });
+    await advance(15_000);
+    expect(load).toHaveBeenCalledTimes(1);
+    release();
+    await advance(0);
+    await advance(5000);
+    expect(load).toHaveBeenCalledTimes(2);
   });
 });
 

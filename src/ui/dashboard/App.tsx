@@ -3,12 +3,12 @@ import type { Reminder, Session } from '../../core/types';
 import type { Range } from '../../core/stats/stats';
 import { listReminders, sessionsInRange } from '../../core/db/queries';
 import { getDb } from '../data';
-import { formatDateTime, formatDuration } from '../format';
+import { formatDateTime, formatDuration, formatSpent, isHttpUrl, shortUrl } from '../format';
 import { ThemeToggle } from '../ThemeToggle';
-import { DomainBarChart, TimelineChart } from './Charts';
+import { BarChart, TimelineChart } from './Charts';
 import {
-  PERIODS, STATUS_TEXT, buildModel, initialView, queryArgs, reminderView, toggleSort,
-  type SortKey, type ViewState,
+  MODES, PERIODS, STATUS_TEXT, buildModel, initialView, queryArgs, reminderView, setMode, toggleSort,
+  type SortKey, type ViewMode, type ViewState,
 } from './state';
 
 export interface DashboardData { sessions: Session[]; reminders: Reminder[] }
@@ -20,24 +20,60 @@ export const defaultLoader: Loader = async (range) => {
   return { sessions, reminders };
 };
 
-const REFRESH_MS = 30_000;
+const REFRESH_MS = 5_000;
+const MODE_KEY = 'lisbon.dashboard.mode';
+
+/** The last chosen table view is a per-viewer convenience; storage may be unavailable. */
+function savedMode(): ViewMode {
+  try {
+    return localStorage.getItem(MODE_KEY) === 'link' ? 'link' : 'domain';
+  } catch {
+    return 'domain';
+  }
+}
+const saveMode = (m: ViewMode) => {
+  try {
+    localStorage.setItem(MODE_KEY, m);
+  } catch {
+    /* ignore */
+  }
+};
 
 export function App({ load = defaultLoader, now = Date.now, charts = true }: { load?: Loader; now?: () => number; charts?: boolean }) {
-  const [view, setView] = useState<ViewState>(initialView);
+  const [view, setView] = useState<ViewState>(() => setMode(initialView, savedMode()));
   const [data, setData] = useState<DashboardData | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [tick, setTick] = useState(0);
 
+  // Light auto-refresh: every 5 s while the page is visible, and at once when it becomes visible or
+  // focused again. Only data changes; filter, sort and scroll live in `view` and the keyed DOM.
   useEffect(() => {
     let alive = true;
-    const run = () =>
-      load(queryArgs(view, now())).then(
-        (d) => { if (alive) { setData(d); setError(null); } },
-        (e) => { if (alive) setError(String(e instanceof Error ? e.message : e)); },
-      );
+    let inflight = false;
+    const run = async () => {
+      if (inflight) return; // never stack requests behind a slow database
+      inflight = true;
+      try {
+        const d = await load(queryArgs(view, now()));
+        if (alive) { setData(d); setError(null); setTick((t) => t + 1); }
+      } catch (e) {
+        if (alive) setError(String(e instanceof Error ? e.message : e));
+      } finally {
+        inflight = false;
+      }
+    };
+    const visible = () => document.visibilityState !== 'hidden';
+    const refreshIfVisible = () => { if (visible()) void run(); };
     void run();
-    const id = setInterval(() => { void run(); setTick((t) => t + 1); }, REFRESH_MS);
-    return () => { alive = false; clearInterval(id); };
+    const id = setInterval(refreshIfVisible, REFRESH_MS);
+    document.addEventListener('visibilitychange', refreshIfVisible);
+    window.addEventListener('focus', refreshIfVisible);
+    return () => {
+      alive = false;
+      clearInterval(id);
+      document.removeEventListener('visibilitychange', refreshIfVisible);
+      window.removeEventListener('focus', refreshIfVisible);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [view.period, load]);
 
@@ -46,6 +82,8 @@ export function App({ load = defaultLoader, now = Date.now, charts = true }: { l
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [data, view, tick],
   );
+  const isLink = view.mode === 'link';
+  const rowCount = isLink ? model.linkRows.length : model.rows.length;
   const reminders = useMemo(() => (data?.reminders ?? []).map(reminderView), [data]);
 
   const sortHeader = (key: SortKey, label: string, align?: 'right') => {
@@ -65,6 +103,13 @@ export function App({ load = defaultLoader, now = Date.now, charts = true }: { l
       <header class="top">
         <h1>Lisbon</h1>
         <div class="top-actions">
+          <div role="group" aria-label="View" class="seg">
+            {MODES.map((m) => (
+              <button type="button" key={m.value} aria-pressed={view.mode === m.value} onClick={() => { saveMode(m.value); setView(setMode(view, m.value)); }}>
+                {m.label}
+              </button>
+            ))}
+          </div>
           <div role="group" aria-label="Period" class="seg">
             {PERIODS.map((p) => (
               <button type="button" key={p.value} aria-pressed={view.period === p.value} onClick={() => setView({ ...view, period: p.value })}>
@@ -80,7 +125,7 @@ export function App({ load = defaultLoader, now = Date.now, charts = true }: { l
 
       <section class="card" aria-labelledby="h-domains">
         <div class="row-between">
-          <h2 id="h-domains">Time per domain</h2>
+          <h2 id="h-domains">{isLink ? 'Time per link' : 'Time per domain'}</h2>
           <span class="muted" data-testid="total">Total {formatDuration(model.totalMs)}</span>
         </div>
         <div class="filter">
@@ -89,30 +134,63 @@ export function App({ load = defaultLoader, now = Date.now, charts = true }: { l
         </div>
         {data === null && !error ? (
           <p class="empty">Loading…</p>
-        ) : model.rows.length === 0 ? (
+        ) : rowCount === 0 ? (
           <p class="empty">{view.filter.trim() ? 'No activity matches this filter.' : 'No activity recorded for this period yet.'}</p>
         ) : (
-          <table>
-            <thead>
-              <tr>{sortHeader('domain', 'Domain')}{sortHeader('ms', 'Time', 'right')}{sortHeader('visits', 'Visits', 'right')}</tr>
-            </thead>
-            <tbody>
-              {model.rows.map((r) => (
-                <tr key={r.domain}>
-                  <th scope="row">{r.domain}</th>
-                  <td class="right">{formatDuration(r.ms)}</td>
-                  <td class="right">{r.visits}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+          isLink ? (
+            <table class="links">
+              <thead>
+                <tr>{sortHeader('title', 'Page')}{sortHeader('ms', 'Time', 'right')}{sortHeader('visits', 'Visits', 'right')}{sortHeader('lastTs', 'Last visited', 'right')}</tr>
+              </thead>
+              <tbody>
+                {model.linkRows.map((r) => (
+                  <tr key={r.url}>
+                    <th scope="row" class="link-cell">
+                      <div class="link-title">{r.title || shortUrl(r.url)}</div>
+                      {isHttpUrl(r.url) ? (
+                        <a class="link-url" href={r.url} target="_blank" rel="noreferrer" title={r.url}>{shortUrl(r.url)}</a>
+                      ) : (
+                        <span class="link-url muted" title={r.url}>{shortUrl(r.url)}</span>
+                      )}
+                    </th>
+                    <td class="right">{formatSpent(r.ms, r.visits)}</td>
+                    <td class="right">{r.visits}</td>
+                    <td class="right nowrap">{formatDateTime(r.lastTs)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          ) : (
+            <table>
+              <thead>
+                <tr>{sortHeader('domain', 'Domain')}{sortHeader('ms', 'Time', 'right')}{sortHeader('visits', 'Visits', 'right')}</tr>
+              </thead>
+              <tbody>
+                {model.rows.map((r) => (
+                  <tr key={r.domain}>
+                    <th scope="row">{r.domain}</th>
+                    <td class="right">{formatSpent(r.ms, r.visits)}</td>
+                    <td class="right">{r.visits}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )
         )}
       </section>
 
       <div class="grid2">
         <section class="card" aria-labelledby="h-bar">
-          <h2 id="h-bar">Top domains</h2>
-          {model.topDomains.length === 0 ? <p class="empty">Nothing to chart yet.</p> : charts ? <DomainBarChart rows={model.topDomains} /> : null}
+          <h2 id="h-bar">{isLink ? 'Top links' : 'Top domains'}</h2>
+          {rowCount === 0 ? (
+            <p class="empty">Nothing to chart yet.</p>
+          ) : charts ? (
+            isLink ? (
+              <BarChart items={model.topLinks.map((r) => ({ label: shortUrl(r.url, 20), ms: r.ms }))} ariaLabel="Bar chart of hours per link" />
+            ) : (
+              <BarChart items={model.topDomains.map((r) => ({ label: r.domain, ms: r.ms }))} ariaLabel="Bar chart of hours per domain" />
+            )
+          ) : null}
         </section>
         <section class="card" aria-labelledby="h-tl">
           <h2 id="h-tl">Timeline</h2>
