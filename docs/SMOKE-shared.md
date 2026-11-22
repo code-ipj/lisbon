@@ -46,12 +46,14 @@ The assumption in `src/core/store/import.ts` (file names `lisbon.db` and `lisbon
 
 Upgrade path caveat found here (harness-specific, documented in the README): Chromium 156 kept running the cached 0.1.1 service worker after the folder was replaced and the browser restarted with `--load-extension`. This happened even with the manifest version changed to 0.2.0: the old `background.js` and chunks that no longer existed on disk were still executing. The new settings page then got no answer from the background ("no response from background"). `chrome.runtime.reload()` on a command-line-loaded extension disables it (`unsupportedDeveloperExtension`). Loading the folder through CDP `Extensions.loadUnpacked` and enabling it registered the new worker. OPFS data survived all of this. A real user upgrades with "Reload" in `chrome://extensions`, which re-registers the worker; that exact click was not exercised.
 
+Behaviour changed after this run (review fix wave, not re-smoked in a browser): a database switch now ends rows still open in the old file at the switch, and closes are scoped to the client and to the database id. Step 8's "a.db untouched" now means "not moved, copied or deleted"; its open rows are ended. Covered by unit tests (`tests/server/switch.test.ts`, `tests/store/rpc-client.test.ts`).
+
 ## Observations (not fixed)
 
 - A page whose title arrives after the tab is shown is recorded as two sessions of the same link. Seen in Firefox: an untitled session of about 12 s, then a few-ms "Page firefox-a" session. This is the tracker's pre-existing title-change handling (unchanged by this branch). The By-link view merges them, but the visit count goes up. Listed in README known limitations.
 - After a Chromium restart, recovery closed its open row at the last heartbeat, which can be before the session started (`end = max(heartbeat, start)`), so up to 30 s are lost. This is the known limitation.
 - When the server switches database files, the old file is not checkpointed: `a.db` stayed 4096 bytes with everything in `a.db-wal`. Native Turso reads the pair correctly. Copying only the `.db` file elsewhere would lose data. Worth a note for people who back up the file.
-- The extension's texts say `lisbon-server token`, but no `lisbon-server` command is installed (there is no `bin` entry). The README now explains that it means `node …/dist/server/lisbon-server.mjs`.
+- The extension's texts say `lisbon-server token`, but no `lisbon-server` command was installed. Fixed afterwards: package.json declares it as a `bin` (`npm link`), and the README explains both ways.
 
 ## Not verified
 

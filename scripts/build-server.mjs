@@ -1,3 +1,4 @@
+import { chmod } from 'node:fs/promises';
 import { build } from 'esbuild';
 
 await build({
@@ -13,3 +14,6 @@ await build({
   external: ['@tursodatabase/*'],
   logLevel: 'info',
 });
+
+// Executable, so `npm link` (package.json "bin") or a symlink in PATH can run it as `lisbon-server`.
+await chmod('dist/server/lisbon-server.mjs', 0o755);

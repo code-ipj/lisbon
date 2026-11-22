@@ -22,7 +22,7 @@ Lisbon has two parts: the local server, which owns the database file, and the ex
 
 ### 1. The server
 
-Needs Node.js 22 or newer.
+Needs Node.js 22 or newer, on a platform the native Turso 0.8.4 binding ships for: Linux x64 or arm64 with glibc, macOS on Apple silicon (arm64), or Windows x64. Intel Macs and musl-based Linux (Alpine) are not supported.
 
 ```sh
 npm ci
@@ -30,7 +30,7 @@ npm run build:server                          # bundles to dist/server/lisbon-se
 node dist/server/lisbon-server.mjs serve      # or: npm run server (builds, then serves)
 ```
 
-In this README and in the extension, `lisbon-server` means `node /path/to/lisbon/dist/server/lisbon-server.mjs` (the bundle is executable, so you can also link it into your `PATH`). The bundle keeps `@tursodatabase/database` and its native platform packages external, so the repository's `node_modules` must stay next to `dist/`.
+In this README and in the extension, `lisbon-server` means `node /path/to/lisbon/dist/server/lisbon-server.mjs`. To have a real `lisbon-server` command, run `npm link` in the repository after building (package.json declares it as a `bin`; the bundle is executable), or symlink `dist/server/lisbon-server.mjs` into a directory on your `PATH`. The bundle keeps `@tursodatabase/database` and its native platform packages external, so the repository's `node_modules` must stay next to `dist/`.
 
 | Command | What it does |
 |---|---|
@@ -75,7 +75,7 @@ When the server is not running or the token is wrong, the popup, dashboard and s
 
 ### Change the database file
 
-In Settings, under "Database file", enter an absolute path ending in `.db` in a folder that exists, choose Change, and confirm. The server opens the file (creating it if needed) and records everything there from then on. The old file is never moved, copied or deleted; its history shows again if you switch back to it. To back up or copy a database, stop the server first and copy the `.db` file together with its `.db-wal` file: recent data may live only in the WAL. The server refuses a path that is not absolute, whose folder does not exist or is not writable, or that points at an existing file that is not a SQLite/Turso database.
+In Settings, under "Database file", enter an absolute path ending in `.db` in a folder that exists, choose Change, and confirm. The server opens the file (creating it if needed) and records everything there from then on. Visits and reminders still running are ended in the old file at the moment of the switch and continue in the new one (each browser notices the switch and re-opens its current visit there). The old file is never moved, copied or deleted; its history shows again if you switch back to it. To back up or copy a database, stop the server first and copy the `.db` file together with its `.db-wal` file: recent data may live only in the WAL. The server refuses a path that is not absolute, whose folder does not exist or is not writable, or that points at an existing file that is not a SQLite/Turso database or that holds another application's tables.
 
 ### Run the server as a service
 
@@ -116,12 +116,13 @@ The version lives in `package.json` (reported by the server's `/health`) and in 
 The server is the only thing that can read or write the history, so access to it is guarded:
 
 - It listens on `127.0.0.1` only, never on other interfaces. There is no TLS because traffic never leaves the machine.
-- Every request needs the token: 32 random bytes (64 hex characters) generated on first start and stored in `config.json` with mode 0600. It is compared in constant time.
-- Requests whose `Host` is not `127.0.0.1:<port>` or `localhost:<port>` are refused (DNS rebinding), and so are requests from web pages: only `chrome-extension://` and `moz-extension://` origins are accepted.
+- The token is the real gate. Every request needs it: 32 random bytes (64 hex characters) generated on first start and stored in `config.json` with mode 0600, compared in constant time.
+- Requests whose `Host` is not `127.0.0.1:<port>` or `localhost:<port>` are refused (DNS rebinding). Requests that carry an `Origin` header are refused unless it is a `chrome-extension://` or `moz-extension://` origin, which keeps web pages out. Requests without an `Origin` (local programs such as `curl`) are accepted when they carry the token.
 - There is no SQL over HTTP: the server accepts a fixed list of typed operations with validated arguments and a 1 MiB body limit.
 - The extension can reach only `http://127.0.0.1:27183` unless you grant another local port in Settings.
+- The files are private to your user: `serve` runs with umask 077, the data directory is created with mode 0700, and the database and its `-wal`/`-shm` files are set to 0600.
 
-What this does not protect against: any program running as your user can read `config.json` (and the database file) and so use the server. Treat the token like a password. To change it, stop the server, replace `token` in `config.json` with 64 new hex characters (for example from `openssl rand -hex 32`), start the server again and paste the new token into each browser.
+What this does not protect against: any program running as your user can read `config.json` (and the database file) and so use the server. A database file created by an older build may have looser permissions until the server opens it again. Treat the token like a password. To change it, stop the server, replace `token` in `config.json` with 64 new hex characters (for example from `openssl rand -hex 32`), start the server again and paste the new token into each browser.
 
 ## Architecture
 

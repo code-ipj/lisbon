@@ -16,13 +16,19 @@ Shared storage through a local server; Firefox works.
 - A per-browser `client_id` on sessions and reminders. Crash recovery and orphan-reminder cleanup only touch the starting browser's own rows, so starting Chrome no longer closes Firefox's live session (and the reverse).
 - One-time import of the Lisbon 0.1 in-browser database (Chrome, from Settings), with an explicit, separate option to delete the old copy afterwards. Reads the old OPFS files (`lisbon.db` and `lisbon.db-wal`) with a small read-only SQLite reader, including data that was never checkpointed out of the WAL; importing twice adds nothing.
 - `docs/SMOKE-shared.md`: Chrome and Firefox smoke test against the server.
+- Database switches are safe for live rows: the server ends every open visit and reminder in the old file at the switch; closes carry the browser's `client_id` (only that client's row is touched) and the database id their ids came from (a stale one is refused with 409); each file has a stable id, reported by `/health` and every RPC answer; the extension then forgets ids from the old file and re-opens its current visit and reminder in the new one.
+- `lisbon-server` as a package `bin` (`npm link`), and `engines.node >= 22`.
 
 ### Changed
 - Both extensions store data only through the server. The Chrome offscreen document, the in-browser Turso WASM engine (`@tursodatabase/database-wasm`) and the `offscreen` permission and `wasm-unsafe-eval` CSP are gone.
 - Host permissions are limited to `http://127.0.0.1:27183/*`; other local ports are optional permissions.
 - Version 0.2.0 for the server and both extensions (the Firefox manifest still said 0.1.0).
+- Database files are private: umask 077 for `serve`, data directory 0700, database and WAL files 0600.
+- Switching to an existing `.db` that holds another application's tables is refused.
+- url, domain and target URL are clipped to 4096 characters in the extension (as titles were), and a 413 answer drops the write instead of retrying it forever. The heartbeat flushes the offline buffer directly.
 
 ### Fixed
+- Upgrading from 0.1 with a reminder running: its stored id named a row of the old in-browser database; it now gets a new server row instead of completing an unrelated one.
 - Firefox: the extension now works. It could not open the in-browser database (no shared WebAssembly memory in extension pages); it now uses the same server code path as Chrome.
 
 ### Known issues
