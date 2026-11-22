@@ -78,3 +78,55 @@ describe('switching to an existing foreign database (M7)', () => {
     await store.close();
   });
 });
+
+describe('filesystems without Unix permissions (vfat, exFAT, CIFS)', () => {
+  it('chmod refusals are a warning: startup and a path switch still work', async () => {
+    const { vi } = await import('vitest');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const cfg = join(root, 'cfg');
+    await saveConfig(cfg, { token: TOKEN, port: 27183, dbPath: join(root, 'a.db') });
+    const codes = ['EPERM', 'ENOTSUP', 'EROFS', 'EACCES'];
+    let i = 0;
+    const chmod = async () => {
+      throw Object.assign(new Error('operation not permitted'), { code: codes[i++ % codes.length] });
+    };
+    const store = await createStore({ configDir: cfg, chmod });
+    await store.setDbPath(join(root, 'b.db'));
+    expect(store.getDbPath()).toBe(join(root, 'b.db'));
+    await store.insertSession({ url: 'https://a', domain: 'a', title: 't', startTs: 1, endTs: null, clientId: 'c' });
+    expect(warn).toHaveBeenCalled();
+    expect(JSON.stringify(warn.mock.calls)).not.toContain(TOKEN);
+    warn.mockRestore();
+    await store.close();
+  });
+
+  it('other chmod errors still fail', async () => {
+    const cfg = join(root, 'cfg');
+    await saveConfig(cfg, { token: TOKEN, port: 27183, dbPath: join(root, 'a.db') });
+    const chmod = async () => {
+      throw Object.assign(new Error('io'), { code: 'EIO' });
+    };
+    await expect(createStore({ configDir: cfg, chmod })).rejects.toThrow('io');
+  });
+});
+
+describe('switching to an older Lisbon database', () => {
+  it('a file with only the original sessions/reminders tables is accepted and migrated', async () => {
+    const cfg = join(root, 'cfg');
+    await saveConfig(cfg, { token: TOKEN, port: 27183, dbPath: join(root, 'a.db') });
+    const store = await createStore({ configDir: cfg });
+    const old = join(root, 'old.db');
+    const o = await openDb({ path: old, connect });
+    await o.exec('CREATE TABLE sessions (id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT NOT NULL, domain TEXT NOT NULL, title TEXT NOT NULL, start_ts INTEGER NOT NULL, end_ts INTEGER)');
+    await o.exec('CREATE TABLE reminders (id INTEGER PRIMARY KEY AUTOINCREMENT, target_url TEXT NOT NULL, goal_ms INTEGER NOT NULL, away_ms INTEGER NOT NULL, created_ts INTEGER NOT NULL, ended_ts INTEGER, focused_ms INTEGER NOT NULL DEFAULT 0, achieved INTEGER)');
+    await o.exec("INSERT INTO sessions (url, domain, title, start_ts, end_ts) VALUES ('https://old', 'old', 'Old', 5, 9)");
+    await o.close();
+    await store.setDbPath(old);
+    expect(store.getDbId()).toMatch(/^[0-9a-f-]{36}$/);
+    expect((await store.sessionsInRange(0, 100)).map((s) => s.url)).toEqual(['https://old']);
+    const id = await store.insertSession({ url: 'https://n', domain: 'n', title: 'N', startTs: 50, endTs: null, clientId: 'c', requestId: 'r1' });
+    expect(await store.insertSession({ url: 'https://n', domain: 'n', title: 'N', startTs: 50, endTs: null, clientId: 'c', requestId: 'r1' })).toBe(id);
+    expect(await store.openSessions('c')).toEqual([{ id, startTs: 50 }]);
+    await store.close();
+  });
+});

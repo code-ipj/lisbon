@@ -81,19 +81,36 @@ async function validateNewPath(input: string): Promise<string> {
 const FILE_MODE = 0o600;
 const DIR_MODE = 0o700;
 
+/** Errors meaning "this filesystem cannot do Unix permissions" (vfat, exFAT, CIFS, read-only mounts). */
+const NO_PERMS = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'EROFS', 'EACCES']);
+const noPerms = (e: unknown): boolean => NO_PERMS.has((e as NodeJS.ErrnoException)?.code ?? '');
+const permWarning = (what: string, e: unknown): void =>
+  console.warn(`Lisbon server: could not make ${what} private (${(e as NodeJS.ErrnoException).code}); this filesystem may not support Unix permissions.`);
+
+type ChmodFn = (path: string, mode: number) => Promise<void>;
+
 /** Creates the file 0600 if it does not exist yet, so it is never briefly world-readable. */
 async function precreate(path: string): Promise<void> {
-  const fh = await open(path, 'a', FILE_MODE);
-  await fh.close();
+  try {
+    const fh = await open(path, 'a', FILE_MODE);
+    await fh.close();
+  } catch (e) {
+    if (!noPerms(e)) throw e;
+    permWarning('the database file', e); // opening the database reports any real problem
+  }
 }
 
-/** chmod 0600 the database and its -wal/-shm files (whichever exist). */
-async function restrict(path: string): Promise<void> {
+/** chmod 0600 the database and its -wal/-shm files (whichever exist); refusals are only a warning. */
+async function restrict(path: string, chmodFn: ChmodFn): Promise<void> {
   for (const f of [path, `${path}-wal`, `${path}-shm`]) {
     try {
-      await chmod(f, FILE_MODE);
+      await chmodFn(f, FILE_MODE);
     } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT') continue;
+      if (!noPerms(e)) throw e;
+      permWarning('the database files', e);
+      return;
     }
   }
 }
@@ -117,7 +134,10 @@ export async function createStore(opts: {
   writeConfig?: (dir: string, cfg: Config) => Promise<void>;
   /** Clock for closing live rows on a file switch; injectable for tests. */
   now?: () => number;
+  /** chmod used to make the database files private; injectable for tests. */
+  chmod?: ChmodFn;
 }): Promise<ServerStore> {
+  const chmodFn: ChmodFn = opts.chmod ?? chmod;
   const now = opts.now ?? Date.now;
   const cfg = await loadConfig(opts.configDir, opts.env);
   let dbPath = cfg.dbPath;
@@ -126,7 +146,7 @@ export async function createStore(opts: {
   await precreate(dbPath);
   let db: NodeDb = await openNodeDb(dbPath);
   await migrate(db);
-  await restrict(dbPath);
+  await restrict(dbPath, chmodFn);
   let dbId = await readDbId(db);
 
   // Single promise queue: every operation, including path switches, runs one at a time.
@@ -174,7 +194,7 @@ export async function createStore(opts: {
         try {
           await assertLisbonOrEmpty(next);
           await migrate(next);
-          await restrict(target);
+          await restrict(target, chmodFn);
           nextId = await readDbId(next);
           await writeConfig(opts.configDir, { ...current, dbPath: target });
         } catch (e) {
