@@ -10,13 +10,13 @@
     "build:firefox": "vite build --mode firefox"
   },
   "dependencies": {
+    "@tursodatabase/database": "0.8.4",
     "@tursodatabase/database-wasm": "0.8.4",
     "preact": "11.2.0",
     "uplot": "1.6.32"
   },
   "devDependencies": {
     "@preact/preset-vite": "2.10.6",
-    "@tursodatabase/database": "0.8.4",
     "@types/chrome": "0.3.7",
     "@types/node": "26.6.6",
     "jsdom": "31.0.1",

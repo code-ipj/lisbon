@@ -15,9 +15,9 @@ async function insertReturningId(db: Db, sql: string, params: unknown[]): Promis
   return num(rows[0].id);
 }
 
-export async function insertSession(db: Db, s: Session): Promise<number> {
-  return insertReturningId(db, 'INSERT INTO sessions (url, domain, title, start_ts, end_ts) VALUES (?, ?, ?, ?, ?)', [
-    s.url, s.domain, s.title, s.startTs, s.endTs,
+export async function insertSession(db: Db, s: Omit<Session, 'id'>): Promise<number> {
+  return insertReturningId(db, 'INSERT INTO sessions (url, domain, title, start_ts, end_ts, client_id) VALUES (?, ?, ?, ?, ?, ?)', [
+    s.url, s.domain, s.title, s.startTs, s.endTs, s.clientId ?? null,
   ]);
 }
 
@@ -39,12 +39,12 @@ export async function sessionsInRange(db: Db, from: number, to: number): Promise
   }));
 }
 
-export async function insertReminder(db: Db, r: Reminder): Promise<number> {
+export async function insertReminder(db: Db, r: Omit<Reminder, 'id'>): Promise<number> {
   return insertReturningId(
     db,
-    `INSERT INTO reminders (target_url, goal_ms, away_ms, created_ts, ended_ts, focused_ms, achieved)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    [r.targetUrl, r.goalMs, r.awayMs, r.createdTs, r.endedTs, r.focusedMs, r.achieved == null ? null : r.achieved ? 1 : 0],
+    `INSERT INTO reminders (target_url, goal_ms, away_ms, created_ts, ended_ts, focused_ms, achieved, client_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    [r.targetUrl, r.goalMs, r.awayMs, r.createdTs, r.endedTs, r.focusedMs, r.achieved == null ? null : r.achieved ? 1 : 0, r.clientId ?? null],
   );
 }
 
@@ -69,10 +69,32 @@ export async function listReminders(db: Db): Promise<Reminder[]> {
   }));
 }
 
-/** Sessions never closed (end_ts IS NULL), oldest first. Used for crash recovery. */
-export async function openSessions(db: Db): Promise<{ id: number; startTs: number }[]> {
-  const rows = await db.all<{ id: number; start_ts: number }>(
-    'SELECT id, start_ts FROM sessions WHERE end_ts IS NULL ORDER BY start_ts, id',
-  );
+/**
+ * Sessions never closed (end_ts IS NULL), oldest first. Used for crash recovery.
+ * With a clientId only that client's rows are returned; without one, all rows (legacy single-client use).
+ */
+export async function openSessions(db: Db, clientId?: string): Promise<{ id: number; startTs: number }[]> {
+  const rows = clientId === undefined
+    ? await db.all<{ id: number; start_ts: number }>(
+        'SELECT id, start_ts FROM sessions WHERE end_ts IS NULL ORDER BY start_ts, id',
+      )
+    : await db.all<{ id: number; start_ts: number }>(
+        'SELECT id, start_ts FROM sessions WHERE end_ts IS NULL AND client_id = ? ORDER BY start_ts, id',
+        [clientId],
+      );
   return rows.map((r) => ({ id: num(r.id), startTs: num(r.start_ts) }));
+}
+
+/** This client's reminders that have not ended yet, oldest first. */
+export async function openReminders(db: Db, clientId: string): Promise<Reminder[]> {
+  const rows = await db.all<ReminderRow>(
+    `SELECT id, target_url, goal_ms, away_ms, created_ts, ended_ts, focused_ms, achieved
+     FROM reminders WHERE ended_ts IS NULL AND client_id = ? ORDER BY created_ts, id`,
+    [clientId],
+  );
+  return rows.map((r) => ({
+    id: num(r.id), targetUrl: r.target_url, goalMs: num(r.goal_ms), awayMs: num(r.away_ms),
+    createdTs: num(r.created_ts), endedTs: numOrNull(r.ended_ts), focusedMs: num(r.focused_ms),
+    achieved: r.achieved == null ? null : num(r.achieved) !== 0, clientId,
+  }));
 }

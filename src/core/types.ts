@@ -5,6 +5,8 @@ export interface Session {
   title: string;
   startTs: number;
   endTs: number | null;
+  /** Which browser client wrote this row (shared storage). */
+  clientId?: string;
 }
 
 export interface Reminder {
@@ -16,4 +18,5 @@ export interface Reminder {
   endedTs: number | null;
   focusedMs: number;
   achieved: boolean | null;
+  clientId?: string;
 }
