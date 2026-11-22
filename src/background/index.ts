@@ -18,6 +18,7 @@ import type { Db } from '../core/db/db-worker';
 import { createDbAccess, type DbAccess } from './db-access';
 import { isBgRequest, type BgRequest, type BgResponse } from './api';
 import { createStartGuard } from './start-guard';
+import { restoreTabId, type TabLookup } from './restore';
 
 const HEARTBEAT_ALARM = 'lisbon-heartbeat';
 const REMINDER_ALARM = 'lisbon-reminder';
@@ -26,6 +27,7 @@ const KEEPALIVE_MS = 20_000; // extension API calls reset the idle-termination t
 const IDLE_DETECTION_S = 60;
 const STORE_HB = 'lastHeartbeat';
 const STORE_REMINDER = 'activeReminder';
+const SESSION_MARK = 'browserSession';
 
 interface StoredReminder {
   id: number;
@@ -155,24 +157,32 @@ async function start(): Promise<void> {
   }
   await seedFromBrowser();
 
+  // storage.session survives service-worker sleep but not a browser restart or extension reload.
+  let browserStart = true;
+  try {
+    browserStart = !(await chrome.storage.session.get(SESSION_MARK))[SESSION_MARK];
+    await chrome.storage.session.set({ [SESSION_MARK]: true });
+  } catch {
+    /* no session storage: treat as browser start (the safe, URL-checked path) */
+  }
+
   // Restore an in-progress reminder (config + focus time so far).
   try {
     const s = (await chrome.storage.local.get(STORE_REMINDER))[STORE_REMINDER] as StoredReminder | undefined;
     if (s) {
       reminderId = s.id;
-      reminderTabId = null;
+      let lookup: TabLookup = 'gone';
       if (s.targetTabId != null) {
-        // Trust the stored tab id only if that tab still exists with the target URL.
         try {
-          const t = await chrome.tabs.get(s.targetTabId);
-          if (t.url && matchesTarget(t.url, s.targetUrl)) {
-            reminderTabId = s.targetTabId;
-            observedTabIds.add(s.targetTabId);
-          }
+          lookup = { url: (await chrome.tabs.get(s.targetTabId)).url };
         } catch {
-          /* tab gone: re-match by URL */
+          lookup = 'gone';
         }
       }
+      reminderTabId = restoreTabId({
+        storedTabId: s.targetTabId, browserStart, lookup, targetUrl: s.targetUrl, matches: matchesTarget,
+      });
+      if (reminderTabId != null) observedTabIds.add(reminderTabId);
       startGuard.claim(async () => {}).catch(() => {});
       reminder = startReminder({
         targetUrl: s.targetUrl, goalMs: s.goalMs, awayMs: s.awayMs, now: Date.now(),
@@ -256,16 +266,6 @@ async function activate(tab: chrome.tabs.Tab): Promise<void> {
   await reminderFocusSync(Date.now());
 }
 
-chrome.runtime.onStartup.addListener(
-  guarded(async () => {
-    // New browser session: tab ids from before are meaningless. Re-match the target by URL.
-    reminderTabId = null;
-    observedTabIds.clear();
-    if (current) observedTabIds.add(current.tabId);
-    if (reminder) await persistReminder(Date.now());
-  }),
-);
-
 chrome.tabs.onActivated.addListener(
   guarded(async ({ tabId, windowId }) => {
     if (windowId !== focusedWindowId) return; // activation in a background window is not attention
@@ -341,11 +341,22 @@ async function handleBg(req: BgRequest): Promise<BgResponse> {
           targetUrl: req.targetUrl, goalMs: req.goalMs, awayMs: req.awayMs, createdTs: now,
           endedTs: null, focusedMs: 0, achieved: null,
         });
+        const tabId = req.tabId ?? (current && matchesTarget(current.url, req.targetUrl) ? current.tabId : null);
+        const prev = { id: reminderId, tab: reminderTabId };
         reminderId = id;
         reminder = r;
-        reminderTabId = req.tabId ?? (current && matchesTarget(current.url, req.targetUrl) ? current.tabId : null);
-        if (reminderTabId != null) observedTabIds.add(reminderTabId);
-        await persistReminder(now);
+        reminderTabId = tabId;
+        try {
+          await persistReminder(now);
+        } catch (e) {
+          // Roll back so a failed start never leaves a running reminder with a freed slot.
+          reminder = null;
+          reminderId = prev.id;
+          reminderTabId = prev.tab;
+          try { await completeReminder(db, id, false, 0, now); } catch { /* closed as orphan on next start */ }
+          throw e;
+        }
+        if (tabId != null) observedTabIds.add(tabId);
       });
       if (!claimed.ok) return { ok: false, error: 'A reminder is already active' };
       return { ok: true };
