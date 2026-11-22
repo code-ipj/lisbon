@@ -1,21 +1,25 @@
 /**
- * Background wiring: browser events -> tracker/reminders -> database.
+ * Background wiring: browser events -> tracker/reminders -> shared store (local Lisbon server).
  *
- * SINGLE-OWNER INVARIANT: this file never opens the database directly on Chrome. All SQL goes
- * through createDbAccess() (offscreen doc on Chrome, in-page owner on Firefox), so exactly one
- * context holds the Turso file. See db-access.ts.
+ * Chrome and Firefox run this same code path: every read and write goes through the RPC store
+ * (src/core/store/rpc-client.ts) to the server on 127.0.0.1; writes made while the server is
+ * unreachable wait in the persistent buffer. This context is the ONLY writer of that buffer and
+ * the only place the per-browser clientId is generated.
  *
  * The Chrome service worker and the Firefox event page can both be torn down at any time, so
- * every wake runs start() once, which (1) closes sessions left open by the previous life at the
- * last persisted heartbeat, (2) restores the active reminder, (3) re-seeds from browser state.
+ * every wake runs start() once, which (1) records a recovery point (last heartbeat + this life's
+ * start), (2) re-seeds from browser state, (3) restores the active reminder, then (4) closes this
+ * client's rows left open by earlier lives. Recovery reads need the server, so a recovery point
+ * stays queued in storage and is retried on the heartbeat alarm until it succeeds.
+ * MV3 timers die with the worker, so the buffer is flushed on every start and heartbeat alarm.
  * Every event handler awaits start() before acting, and listeners are registered synchronously.
  */
 import { createTracker, type IdleState, type TabInfo } from '../core/tracker/tracker';
 import { startReminder, type ActiveReminder, type ReminderAction } from '../core/reminders/reminders';
-import { closeSession, completeReminder, insertReminder, insertSession, listReminders, openSessionsAll } from '../core/db/queries';
-import { isDbMessage } from '../core/db/messages';
-import type { Db } from '../core/db/db-worker';
-import { createDbAccess, type DbAccess } from './db-access';
+import { createRpcStore } from '../core/store/rpc-client';
+import { createBuffer, type BufferEntry } from '../core/store/buffer';
+import { chromeKv, getClientId, getConnection, watchSettingsChanges } from '../core/store/settings';
+import { recoverOwn } from './recover';
 import { isBgRequest, type BgRequest, type BgResponse } from './api';
 import { createStartGuard } from './start-guard';
 import { restoreTabId, type TabLookup } from './restore';
@@ -29,6 +33,14 @@ const IDLE_DETECTION_S = 60;
 const STORE_HB = 'lastHeartbeat';
 const STORE_REMINDER = 'activeReminder';
 const SESSION_MARK = 'browserSession';
+const STORE_RECOVERY = 'lisbon.pendingRecovery';
+const MAX_RECOVERY_POINTS = 50;
+
+/** One background life that ended without closing its rows: its last heartbeat and the next life's start. */
+interface RecoveryPoint {
+  hb: number;
+  before: number;
+}
 
 interface StoredReminder {
   id: number;
@@ -42,8 +54,13 @@ interface StoredReminder {
 
 const log = (...a: unknown[]) => console.error('[lisbon]', ...a);
 
-let access!: DbAccess;
-let db!: Db;
+const onDrop = (e: BufferEntry, reason: string) => console.warn('[lisbon] buffered write dropped:', e.op, reason);
+const buffer = createBuffer(chromeKv(), undefined, onDrop);
+const store = createRpcStore({ getSettings: getConnection, buffer, onDrop });
+// Another context (settings page) changed url/token: retry the buffer and drop the cached status.
+watchSettingsChanges(() => void store.settingsChanged().catch((e) => log('settings change flush failed', e)));
+
+let clientId!: string;
 let tracker!: ReturnType<typeof createTracker>;
 let reminder: ActiveReminder | null = null;
 let reminderId = 0;
@@ -100,7 +117,7 @@ async function applyActions(actions: ReminderAction[]): Promise<boolean> {
       reminderTabId = null;
       startGuard.release();
       try {
-        await completeReminder(db, id, a.achieved, a.focusedMs, a.endedTs);
+        await store.completeReminder(id, a.achieved, a.focusedMs, a.endedTs);
       } catch (e) {
         log('completeReminder failed', e);
       }
@@ -131,23 +148,28 @@ async function reminderTargetClosed(now: number): Promise<void> {
 // ---- startup / recovery ------------------------------------------------------------------
 
 async function start(): Promise<void> {
-  access = await createDbAccess();
-  db = access.db;
+  const bootTs = Date.now();
+  clientId = await getClientId();
   tracker = createTracker({
     now: Date.now,
     onError: (e) => log('tracker store error', e),
     store: {
-      openSession: (s) => insertSession(db, { ...s, endTs: null }),
-      closeSession: (id, endTs) => closeSession(db, id, endTs),
+      openSession: (s) => store.insertSession({ ...s, endTs: null, clientId }),
+      closeSession: (id, endTs) => store.closeSession(id, endTs),
     },
   });
+  // Retry writes buffered by an earlier life (its backoff timer died with it).
+  void store.flush().catch((e) => log('flush failed', e));
 
-  // Crash/restart recovery: close whatever the previous life left open, at its last heartbeat.
+  // Crash/restart recovery point: rows this client opened before now end at the last heartbeat.
+  // Recorded before seeding, carried out once the server answers (rows from this life are newer).
   try {
     const hb = ((await chrome.storage.local.get(STORE_HB))[STORE_HB] as number | undefined) ?? 0;
-    await tracker.recover(hb, await openSessionsAll(db));
+    const points = await loadRecoveryPoints();
+    points.push({ hb, before: bootTs });
+    await chrome.storage.local.set({ [STORE_RECOVERY]: points.slice(-MAX_RECOVERY_POINTS) });
   } catch (e) {
-    log('recovery failed', e);
+    log('recording recovery point failed', e);
   }
 
   chrome.idle.setDetectionInterval(IDLE_DETECTION_S);
@@ -195,22 +217,50 @@ async function start(): Promise<void> {
     log('reminder restore failed', e);
   }
 
-  // Reminder rows left open with no live reminder (crash between insert and persist, failed
-  // completion) are closed as not achieved.
-  try {
-    for (const r of await listReminders(db)) {
-      if (r.endedTs == null && r.id != null && !(reminder && r.id === reminderId)) {
-        await completeReminder(db, r.id, false, r.focusedMs, Date.now());
-      }
-    }
-  } catch (e) {
-    log('orphan reminder cleanup failed', e);
-  }
+  // Close this client's rows left open by earlier lives (sessions at their last heartbeat; reminder
+  // rows with no live reminder as not achieved). Never blocks startup on the server.
+  void runRecovery();
 
   await ensureAlarms();
   await heartbeat();
   setInterval(() => void heartbeat().catch((e) => log('heartbeat failed', e)), KEEPALIVE_MS);
   setInterval(() => void reconcile().catch((e) => log('reconcile failed', e)), KEEPALIVE_MS);
+}
+
+async function loadRecoveryPoints(): Promise<RecoveryPoint[]> {
+  const raw = (await chrome.storage.local.get(STORE_RECOVERY))[STORE_RECOVERY];
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((p): p is RecoveryPoint => !!p && typeof p.hb === 'number' && typeof p.before === 'number');
+}
+
+let recovering: Promise<void> | undefined;
+/** Carries out queued recovery points in order; anything not done stays queued for the next try. */
+function runRecovery(): Promise<void> {
+  recovering ??= (async () => {
+    try {
+      await store.flush();
+      // Rows still in the buffer are not on the server yet; reading now would miss them.
+      if (await store.hasPending()) return;
+      for (const p of await loadRecoveryPoints()) {
+        const keep: number[] = [];
+        if (reminder) {
+          keep.push(reminderId);
+          if (reminderId < 0) {
+            const real = await buffer.resolve(reminderId);
+            if (real !== undefined) keep.push(real);
+          }
+        }
+        await recoverOwn(store, clientId, p.hb, { now: Date.now(), before: p.before, keepReminderIds: keep });
+        const rest = (await loadRecoveryPoints()).filter((q) => !(q.hb === p.hb && q.before === p.before));
+        await chrome.storage.local.set({ [STORE_RECOVERY]: rest });
+      }
+    } catch (e) {
+      log('recovery postponed', e instanceof Error ? e.message : e);
+    } finally {
+      recovering = undefined;
+    }
+  })();
+  return recovering;
 }
 
 async function seedFromBrowser(): Promise<void> {
@@ -384,6 +434,8 @@ chrome.alarms.onAlarm.addListener(
   guarded(async (alarm) => {
     if (alarm.name === HEARTBEAT_ALARM) {
       await heartbeat();
+      // Flushes the buffer (MV3 backoff timers die with the worker), then retries recovery.
+      void runRecovery();
       await reconcile();
     }
     else if (alarm.name === REMINDER_ALARM) await reminderTick();
@@ -393,6 +445,7 @@ chrome.alarms.onAlarm.addListener(
 // ---- runtime messages --------------------------------------------------------------------
 
 async function handleBg(req: BgRequest): Promise<BgResponse> {
+  if (req.type === 'status') return { ok: true, status: await store.status(), pending: await store.hasPending() };
   if (startError) return { ok: false, error: `Lisbon could not start: ${startError}` };
   const now = Date.now();
   switch (req.type) {
@@ -402,9 +455,9 @@ async function handleBg(req: BgRequest): Promise<BgResponse> {
           targetUrl: req.targetUrl, goalMs: req.goalMs, awayMs: req.awayMs, now,
           focused: !!current && windowFocused && !idle && !current.incognito && matchesTarget(current.url, req.targetUrl),
         });
-        const id = await insertReminder(db, {
+        const id = await store.insertReminder({
           targetUrl: req.targetUrl, goalMs: req.goalMs, awayMs: req.awayMs, createdTs: now,
-          endedTs: null, focusedMs: 0, achieved: null,
+          endedTs: null, focusedMs: 0, achieved: null, clientId,
         });
         const tabId = req.tabId ?? (current && matchesTarget(current.url, req.targetUrl) ? current.tabId : null);
         const prev = { id: reminderId, tab: reminderTabId };
@@ -418,7 +471,7 @@ async function handleBg(req: BgRequest): Promise<BgResponse> {
           reminder = null;
           reminderId = prev.id;
           reminderTabId = prev.tab;
-          try { await completeReminder(db, id, false, 0, now); } catch { /* closed as orphan on next start */ }
+          try { await store.completeReminder(id, false, 0, now); } catch { /* closed as orphan on next start */ }
           throw e;
         }
         if (tabId != null) observedTabIds.add(tabId);
@@ -448,12 +501,10 @@ chrome.runtime.onMessage.addListener((msg: unknown, sender, sendResponse) => {
       .then(sendResponse);
     return true;
   }
-  // Firefox: this page owns the DB, so it answers db messages from popup/dashboard.
-  if (isDbMessage(msg) && __TARGET__ === 'firefox') {
-    started.then(() => access.handle!(msg.req)).then(sendResponse);
-    return true;
-  }
   return false;
 });
 
-declare const __TARGET__: 'chrome' | 'firefox' | 'test';
+// The per-browser id is generated here only (never in UI pages); start() also ensures it exists.
+chrome.runtime.onInstalled.addListener(() => {
+  void getClientId().catch((e) => log('clientId init failed', e));
+});

@@ -6,7 +6,8 @@ import { resolve } from 'node:path';
 type Target = 'chrome' | 'firefox';
 
 // `vite build --mode chrome|firefox` emits a loadable extension to dist/<target>.
-// HTML pages live in src/pages so they land at the extension root (offscreen.html, popup.html, ...).
+// HTML pages live in src/pages so they land at the extension root (popup.html, dashboard.html).
+// Both targets share one background code path (storage is the local server over RPC).
 export default defineConfig(({ mode }) => {
   const target: Target | null = mode === 'chrome' || mode === 'firefox' ? mode : null;
   const root = resolve(import.meta.dirname, 'src/pages');
@@ -15,7 +16,6 @@ export default defineConfig(({ mode }) => {
     popup: resolve(root, 'popup.html'),
     dashboard: resolve(root, 'dashboard.html'),
   };
-  if (target === 'chrome') input.offscreen = resolve(root, 'offscreen.html');
 
   return {
     plugins: [

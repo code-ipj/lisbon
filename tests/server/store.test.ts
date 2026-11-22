@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { connect } from '@tursodatabase/database';
 import { openDb, type Db } from '../../src/core/db/db-worker';
 import { migrate } from '../../src/core/db/schema';
-import { insertReminder, insertSession, openReminders, openSessions, openSessionsAll } from '../../src/core/db/queries';
+import { insertReminder, insertSession, openReminders, openSessions } from '../../src/core/db/queries';
 import { saveConfig, loadConfig, ConfigError } from '../../server/config';
 import { createStore } from '../../server/store';
 
@@ -35,7 +35,7 @@ describe('clientId queries', () => {
   it('rows without clientId store null and are not returned for a client', async () => {
     await insertSession(db, sess());
     expect(await openSessions(db, 'a')).toEqual([]);
-    expect(await openSessionsAll(db)).toHaveLength(1);
+    expect(await db.all('SELECT id FROM sessions WHERE end_ts IS NULL')).toHaveLength(1);
   });
 
   it('migrate adds client_id to older tables', async () => {
@@ -194,7 +194,7 @@ describe('idempotent inserts (requestId)', () => {
     const a = await insertSession(db, sess({ clientId: 'a', requestId: 'r-1' }));
     const b = await insertSession(db, sess({ clientId: 'a', requestId: 'r-1' }));
     expect(b).toBe(a);
-    expect(await openSessionsAll(db)).toHaveLength(1);
+    expect(await db.all('SELECT id FROM sessions WHERE end_ts IS NULL')).toHaveLength(1);
     const c = await insertSession(db, sess({ clientId: 'b', requestId: 'r-1' }));
     expect(c).not.toBe(a);
     const r1 = await insertReminder(db, rem({ clientId: 'a', requestId: 'r-1' }));

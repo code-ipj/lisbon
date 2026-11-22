@@ -99,14 +99,6 @@ export async function openSessions(db: Db, clientId: string): Promise<{ id: numb
   return rows.map((r) => ({ id: num(r.id), startTs: num(r.start_ts) }));
 }
 
-/** @deprecated Legacy single-client helper for the current extension code; removed in Task 5. */
-export async function openSessionsAll(db: Db): Promise<{ id: number; startTs: number }[]> {
-  const rows = await db.all<{ id: number; start_ts: number }>(
-    'SELECT id, start_ts FROM sessions WHERE end_ts IS NULL ORDER BY start_ts, id',
-  );
-  return rows.map((r) => ({ id: num(r.id), startTs: num(r.start_ts) }));
-}
-
 /** This client's reminders that have not ended yet, oldest first. */
 export async function openReminders(db: Db, clientId: string): Promise<Reminder[]> {
   const rows = await db.all<ReminderRow>(
