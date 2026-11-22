@@ -1,0 +1,42 @@
+# Smoke test: dist/chrome
+
+Run on 2026-11-22 against `npm run build:chrome` output (commit-time tree), in snap Chromium 156.0.8078.47
+(`/snap/bin/chromium --headless=new --load-extension=dist/chrome`, fresh profile directory, driven over the
+Chrome DevTools Protocol; branded google-chrome ignores `--load-extension`). A local HTTP server on
+`localhost:8765` provided a trackable page.
+
+## Static checks (from a clean `rm -rf node_modules dist`)
+
+| Check | Result |
+|---|---|
+| `npm ci` | pass, 0 vulnerabilities |
+| `npm test` | pass: 133 passed, 1 skipped (pre-existing Sao_Paulo placeholder) |
+| `npm run typecheck` | pass |
+| `npm run build:chrome` / `build:firefox` | pass |
+| Every path in `dist/chrome/manifest.json` exists (background.js, popup.html, dashboard.html, icons 48/128) | pass |
+| Same for `dist/firefox/manifest.json` | pass |
+| Every script/stylesheet/modulepreload referenced by the built HTML pages exists in `dist/chrome` | pass |
+| `offscreen.html` (created at runtime, not in the manifest) is present | pass |
+
+## Browser checklist (Chrome)
+
+| # | Step | Result |
+|---|---|---|
+| 1 | Extension loads from `dist/chrome`; service worker and offscreen document appear as targets; no uncaught exceptions in the popup/dashboard pages | pass |
+| 2 | Open a real http tab (`localhost:8765`) and keep it focused ~45 s: a session is recorded | pass |
+| 3 | Dashboard shows it (`localhost`, 44 s, 1 visit, total 44 s) | pass |
+| 4 | Popup: pick "A link", enter the URL and a 5 min goal, Start: "Reminder running" card shows `0s of 5m` | pass |
+| 5 | Popup: Cancel reminder: form returns | pass |
+| 6 | Close the browser, relaunch with the same profile: dashboard still shows the `localhost` session (44 s) and the cancelled reminder | pass |
+| 7 | Cancelled reminder appears in history as "Missed" | observed; known limitation (see README) |
+
+## Not verified
+
+- Real desktop notifications (headless), idle/lock transitions, window blur/refocus, private windows, branded Google Chrome, a long (hours) run.
+- Visit count after restart was 2 for the same domain (session split by crash-recovery close at the last heartbeat plus a re-seed); time total was unchanged.
+- Firefox: the build is emitted but the database cannot open there (see README); not smoke-tested beyond the static checks.
+
+## Notes
+
+- Snap Chromium has a private `/tmp`: a profile path reused across runs may silently contain old data. Use a new directory name for a truly fresh profile.
+- After the run, one earlier Chromium process tree (from a first, discarded run whose profile held stale data) could not be signalled (`kill: Permission denied`, snap confinement). Later runs exited cleanly via `Browser.close`.

@@ -3,6 +3,20 @@
 All notable changes to Lisbon are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.1.0] - 2026-11-22
+
+First Chrome release.
+
+### Added
+- Popup (start and cancel an attention reminder) and dashboard (day/week/month ranges, per-domain table with filter and sort, top-domain and timeline charts, reminder history) with light, dark and system themes.
+- `npm run build:chrome` and `npm run build:firefox`; smoke-test record in `docs/SMOKE.md`; README with install and architecture notes.
+
+### Known issues
+- Firefox build is emitted but non-functional (database cannot open; see Unreleased known issues and README). Chrome ships first.
+- A cancelled reminder is shown as "Missed".
+- No previous-period navigation on the dashboard.
+- Up to about 30 s of tracked time can be lost when the service worker is killed.
+
 ## [Unreleased]
 
 ### Added
