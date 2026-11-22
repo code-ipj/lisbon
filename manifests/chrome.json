@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "Lisbon",
+  "version": "0.1.0",
+  "description": "Track time per tab and domain, with attention reminders.",
+  "permissions": ["tabs", "idle", "alarms", "notifications", "offscreen", "storage"],
+  "background": { "service_worker": "background.js", "type": "module" },
+  "action": { "default_popup": "popup.html" },
+  "options_page": "dashboard.html",
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+  }
+}
