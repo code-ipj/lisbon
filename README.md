@@ -65,7 +65,9 @@ node dist/server/lisbon-server.mjs install-service [--enable] [--port N] [--conf
 node dist/server/lisbon-server.mjs uninstall-service [--apply]
 ```
 
-`install-service` writes `~/.config/systemd/user/lisbon.service` (Linux) or `~/Library/LaunchAgents/ch.lisbon.server.plist` (macOS), keeps any previous file as `.bak`, and prints the exact commands to enable it (`systemctl --user daemon-reload && systemctl --user enable --now lisbon.service`, or `launchctl bootstrap gui/$UID <plist>`). It only runs them when you pass `--enable`. `uninstall-service` removes the file and prints the disable commands; `--apply` runs them. Other platforms are not supported by these commands: start the server manually.
+`install-service` writes `~/.config/systemd/user/lisbon.service` (Linux) or `~/Library/LaunchAgents/ch.lisbon.server.plist` (macOS), keeps any previous file as `.bak`, and prints the exact commands to enable it (`systemctl --user daemon-reload && systemctl --user enable --now lisbon.service`, or `launchctl bootstrap gui/$UID <plist>`). It only runs them when you pass `--enable`. `uninstall-service` without `--apply` is a dry run: it changes nothing and prints the ordered commands (stop and disable, remove the file, reload). With `--apply` it runs them. Other platforms are not supported by these commands: start the server manually.
+
+A systemd user service runs only while you are logged in unless lingering is on: `loginctl enable-linger $USER`. Read its logs with `journalctl --user -u lisbon` (on macOS see the `logs` folder in the config directory). Re-running `install-service` with unchanged settings changes nothing; if the file changes, the old one is kept as `<file>.bak.<UTC timestamp>`.
 
 The service records the absolute path of the built file and of the Node binary. If you move the repository, rebuild, or switch Node versions, re-run `install-service`.
 

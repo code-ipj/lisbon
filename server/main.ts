@@ -43,7 +43,8 @@ async function main(): Promise<void> {
     return;
   }
   if (cmd === 'uninstall-service') {
-    await uninstallService({ home: homedir(), platform: process.platform, apply });
+    const r = await uninstallService({ home: homedir(), platform: process.platform, apply });
+    if (r.failed) process.exitCode = 1;
     return;
   }
   if (cmd === 'token') {
