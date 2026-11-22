@@ -68,3 +68,11 @@ export async function listReminders(db: Db): Promise<Reminder[]> {
     achieved: r.achieved == null ? null : num(r.achieved) !== 0,
   }));
 }
+
+/** Sessions never closed (end_ts IS NULL), oldest first. Used for crash recovery. */
+export async function openSessions(db: Db): Promise<{ id: number; startTs: number }[]> {
+  const rows = await db.all<{ id: number; start_ts: number }>(
+    'SELECT id, start_ts FROM sessions WHERE end_ts IS NULL ORDER BY start_ts, id',
+  );
+  return rows.map((r) => ({ id: num(r.id), startTs: num(r.start_ts) }));
+}

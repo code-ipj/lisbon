@@ -139,3 +139,15 @@ describe('clock safety', () => {
     expect(c.type === 'complete' && c.endedTs).toBeGreaterThanOrEqual(10 * MIN);
   });
 });
+
+describe('restoring after a background restart', () => {
+  it('starts from previously accumulated focus time', () => {
+    const r = startReminder({ targetUrl: 'u', goalMs: 10 * MIN, awayMs: 10 * MIN, now: 0, accumulatedMs: 9 * MIN });
+    expect(r.focusedMs(0)).toBe(9 * MIN);
+    const actions = r.onAlarm(MIN);
+    expect(actions.some((a) => a.type === 'complete' && a.achieved)).toBe(true);
+  });
+  it('rejects negative or non-finite accumulatedMs', () => {
+    expect(() => startReminder({ targetUrl: 'u', goalMs: 1, awayMs: 1, accumulatedMs: -1 })).toThrow(RangeError);
+  });
+});

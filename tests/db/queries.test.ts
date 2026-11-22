@@ -8,6 +8,7 @@ import {
   insertReminder,
   insertSession,
   listReminders,
+  openSessions,
   sessionsInRange,
 } from '../../src/core/db/queries';
 
@@ -102,5 +103,22 @@ describe('reminders', () => {
     const byId = Object.fromEntries((await listReminders(db)).map((r) => [r.id, r]));
     expect(byId[a]).toMatchObject({ achieved: true, focusedMs: 1200, endedTs: 99 });
     expect(byId[b]).toMatchObject({ achieved: false, focusedMs: 300, endedTs: 98 });
+  });
+});
+
+describe('openSessions', () => {
+  it('returns only sessions with end_ts IS NULL, oldest first', async () => {
+    const a = await insertSession(db, sess({ startTs: 300 }));
+    const b = await insertSession(db, sess({ startTs: 100 }));
+    const c = await insertSession(db, sess({ startTs: 200 }));
+    await closeSession(db, c, 250);
+    expect(await openSessions(db)).toEqual([
+      { id: b, startTs: 100 },
+      { id: a, startTs: 300 },
+    ]);
+  });
+
+  it('returns [] when nothing is open', async () => {
+    expect(await openSessions(db)).toEqual([]);
   });
 });

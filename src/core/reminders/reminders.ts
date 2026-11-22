@@ -16,6 +16,8 @@ export interface StartReminderOptions {
   focused?: boolean;
   /** Max observed gap credited as focus; larger gaps (sleep, clock jumps) are unobserved. Default 90000. */
   maxGapMs?: number;
+  /** Focus time already credited (restoring a reminder after a background restart). Default 0. */
+  accumulatedMs?: number;
 }
 
 export interface ActiveReminder {
@@ -42,7 +44,9 @@ export function startReminder(opts: StartReminderOptions): ActiveReminder {
 
   const createdTs = opts.now ?? Date.now();
   let focused = opts.focused ?? true;
-  let accumulated = 0;
+  const restored = opts.accumulatedMs ?? 0;
+  if (!Number.isFinite(restored) || restored < 0) throw new RangeError('accumulatedMs must be a non-negative finite number');
+  let accumulated = restored;
   let last = createdTs; // monotonic: never moves backwards
   let nextAwayNotify = focused ? Infinity : createdTs + awayMs;
   const maxGapMs = opts.maxGapMs ?? 90_000;
