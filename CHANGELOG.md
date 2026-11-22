@@ -3,6 +3,20 @@
 All notable changes to Lisbon are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.1.1] - 2026-11-22
+
+### Fixed
+- Switching to an already-loaded tab did not start or resume its timer. `tabs.onActivated` was compared with a cached "focused window id" that `windows.onFocusChanged` maintains; a spurious `WINDOW_ID_NONE` (reproduced in Chromium) left the cache stale and every later switch was silently dropped. The worker now asks the browser (`windows.get`, `getLastFocused`) whether the window is focused, treats a `NONE` the browser contradicts as spurious, re-checks idle state on activation, and reconciles cached focus and idle state every 20 s so missed events self-heal.
+- Short views were hidden: a session that opened and closed within a millisecond was skipped, and durations under one second read "0s". Such sessions now count as visits, and show as "<1s".
+- The dashboard loaded once on open, so new sessions only appeared after a reload. It now refreshes every 5 s while visible and when the page becomes visible or focused, without resetting filter, sort or scroll, and without redrawing the charts unless their data changed.
+
+### Added
+- "By link" dashboard view next to "By domain": one row per distinct link (URL without `#fragment`) with title, shortened URL (clickable, http/https only), time, visits and last visited; sortable and filterable; the bar chart shows top links. The chosen view is remembered.
+- Open (still running) sessions are measured up to now in every table and chart.
+
+### Changed
+- Version 0.1.1 for the Chrome build.
+
 ## [0.1.0] - 2026-11-22
 
 First Chrome release.

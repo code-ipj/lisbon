@@ -7,7 +7,11 @@ Status: Chrome (Chromium, Manifest V3) works. Firefox is blocked, see below.
 ## Features
 
 - Time per tab and domain, counted only while the tab is focused and you are not idle.
-- Dashboard with day, week and month ranges, a per-domain table (filter and sort), top-domain and timeline charts, and light/dark/system themes.
+- Dashboard with day, week and month ranges, light/dark/system themes, filter and sort, and two views chosen with a "By domain | By link" toggle (the choice is remembered; By domain is the default):
+  - By domain: time, visits per domain, and a top-domains chart.
+  - By link: one row per distinct link with page title, shortened URL (full URL on hover, opens in a new tab; http/https only), total time, visits and last visited, and a top-links chart. A link is the URL with its `#fragment` removed (the query string is kept), so the same page in several tabs, revisited, or opened with different `#anchors` is a single row.
+- Every focused view is recorded, however short: a view of under a second is listed as "<1s" and still counts as a visit. A session still running is shown immediately, measured up to now.
+- The dashboard refreshes itself every 5 s while visible, and at once when you return to it. Your filter, sort and scroll position are kept.
 - Attention reminders: pick the current tab or a link, set a focus goal and an away limit; get a desktop notification when you drift off; history of achieved and not-achieved reminders.
 - Toolbar popup to start and cancel a reminder.
 - Crash and restart recovery: sessions left open are closed at the last saved heartbeat; an active reminder is restored.

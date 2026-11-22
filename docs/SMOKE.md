@@ -40,3 +40,10 @@ Chrome DevTools Protocol; branded google-chrome ignores `--load-extension`). A l
 
 - Snap Chromium has a private `/tmp`: a profile path reused across runs may silently contain old data. Use a new directory name for a truly fresh profile.
 - After the run, one earlier Chromium process tree (from a first, discarded run whose profile held stale data) could not be signalled (`kill: Permission denied`, snap confinement). Later runs exited cleanly via `Browser.close`.
+
+## 0.1.1 re-check (2026-11-22, snap Chromium 156, CDP, same method)
+
+- Tab-switch drop reproduced on the 0.1.0 build: after opening and closing a second window, `windows.onFocusChanged` delivered `-1` while `windows.getAll()` still reported the window as focused; the next three `tabs.update(active)` switches produced no new session rows. With the fix, the same sequence records a session per switch (4 of 4 fresh-profile runs).
+- A 340 ms focus of a tab produced a stored session and appeared in the open dashboard without a reload.
+- Dashboard: filter text, scroll position and chart elements survived two automatic refreshes.
+- Not verified: real window-manager focus behaviour on Linux desktops (headless/Xvfb only), idle/lock transitions.
