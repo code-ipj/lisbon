@@ -3,12 +3,13 @@
  * (reminder control, connection status).
  *
  * Popup, dashboard and settings are READ-ONLY clients of the server: they never write the offline
- * buffer and never generate a clientId (the background owns both). The only write here is the
- * explicit database path change from the settings page (`POST /config`).
+ * buffer and never generate a clientId (the background owns both). The only writes here are the
+ * explicit database path change from the settings page (`POST /config`) and the one-time legacy
+ * import (core/store/import.ts), which uses the background-owned clientId.
  * The token is sent only in the Authorization header and is never logged.
  */
 import { BG_MESSAGE_TARGET, type BgRequest, type BgResponse } from '../background/api';
-import { getSettings, validateServerUrl } from '../core/store/settings';
+import { CLIENT_ID_KEY, getSettings, validateServerUrl } from '../core/store/settings';
 import { StoreUnavailableError, type ConnectionStatus } from '../core/store/types';
 import type { Reminder, Session } from '../core/types';
 
@@ -25,6 +26,21 @@ export async function backgroundStatus(): Promise<ConnectionStatus | null> {
   } catch {
     return null;
   }
+}
+
+/**
+ * This browser's clientId for the legacy import: read from storage, or asked from the background
+ * (which owns generation) when it does not exist yet. Never generated here.
+ */
+export async function browserClientId(
+  read: () => Promise<unknown> = async () => (await chrome.storage.local.get(CLIENT_ID_KEY))[CLIENT_ID_KEY],
+  ask: () => Promise<BgResponse> = () => sendBg({ type: 'clientId' }),
+): Promise<string> {
+  const cur = await read();
+  if (typeof cur === 'string' && cur) return cur;
+  const r = await ask();
+  if (r.ok && typeof r.clientId === 'string' && r.clientId) return r.clientId;
+  throw new Error(r.ok ? 'The background did not return an id for this browser.' : r.error);
 }
 
 export interface Conn {

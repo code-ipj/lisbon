@@ -439,6 +439,8 @@ chrome.alarms.onAlarm.addListener(
 
 async function handleBg(req: BgRequest): Promise<BgResponse> {
   if (req.type === 'status') return { ok: true, status: await store.status(), pending: await store.hasPending() };
+  // The id is generated here only (UI pages ask instead of creating one).
+  if (req.type === 'clientId') return { ok: true, clientId: await getClientId() };
   if (startError) return { ok: false, error: `Lisbon could not start: ${startError}` };
   const now = Date.now();
   switch (req.type) {

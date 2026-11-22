@@ -10,7 +10,8 @@ import { App as Settings, type SettingsApi } from '../../src/ui/settings/App';
 import { App as Dashboard } from '../../src/ui/dashboard/App';
 import { App as Popup, type PopupApi } from '../../src/ui/popup/App';
 import { ConnectionBanner } from '../../src/ui/ConnectionBanner';
-import { NOT_LISBON, createReader, getReader, openOrFocus, type TabsApi } from '../../src/ui/data';
+import { NOT_LISBON, browserClientId, createReader, getReader, openOrFocus, type TabsApi } from '../../src/ui/data';
+import type { LegacyApi } from '../../src/ui/settings/LegacyImport';
 import { healthNotice, pathNotice, permissionPattern } from '../../src/ui/settings/state';
 import { StoreUnavailableError, type ConnectionStatus } from '../../src/core/store/types';
 
@@ -441,5 +442,82 @@ describe('fix round 1', () => {
       expect(api.create).toHaveBeenCalledWith({ url: DASH });
       expect(api.update).not.toHaveBeenCalled();
     });
+  });
+});
+
+describe('legacy import card', () => {
+  const exportData = {
+    rows: { sessions: [{ url: 'u', domain: 'd', title: 't', startTs: 1, endTs: 2 }], reminders: [] },
+    open: 2, invalid: 0,
+  };
+  function mkLegacy(over: Partial<LegacyApi> = {}): LegacyApi {
+    return {
+      present: vi.fn(async () => true),
+      read: vi.fn(async () => exportData),
+      clientId: vi.fn(async () => 'chrome-id'),
+      post: vi.fn(async (_c, _id, _rows, _f, onProgress) => { onProgress({ done: 1, total: 1, inserted: 1, skipped: 0 }); return { inserted: 1, skipped: 0 }; }),
+      remove: vi.fn(async () => {}),
+      ...over,
+    };
+  }
+  const saved = { url: 'http://127.0.0.1:27183', token: TOKEN };
+
+  it('is hidden without a legacy database or on browsers without the feature', async () => {
+    await mount(mkApi({ legacy: mkLegacy({ present: async () => false }) }, saved));
+    expect(host.textContent).not.toContain('Old data in this browser');
+    render(null, host);
+    await mount(mkApi({ legacy: null }, saved));
+    expect(host.textContent).not.toContain('Old data in this browser');
+  });
+
+  it('imports with this browser\'s clientId, then deletes only after an explicit confirmation', async () => {
+    const legacy = mkLegacy();
+    await mount(mkApi({ legacy }, saved));
+    await click(btn("Import this browser's old data"));
+    expect(legacy.post).toHaveBeenCalledWith(saved, 'chrome-id', exportData.rows, expect.any(Function), expect.any(Function));
+    expect(q('#legacy-notice').textContent).toContain('Imported 1 row from this browser');
+    expect(q('#legacy-notice').textContent).toContain('2 unfinished sessions or reminders');
+    expect(legacy.remove).not.toHaveBeenCalled();
+
+    await click(btn('Delete old data from this browser…'));
+    const body = q('#legacy-confirm-body').textContent!;
+    expect(body).toContain('lisbon.db and lisbon.db-wal');
+    expect(body).toContain('cannot be undone');
+    await click(btn('Cancel'));
+    expect(legacy.remove).not.toHaveBeenCalled();
+
+    await click(btn('Delete old data from this browser…'));
+    await click(btn('Delete old data'));
+    expect(legacy.remove).toHaveBeenCalledTimes(1);
+    expect(q('#legacy-notice').textContent).toContain('Old database deleted');
+  });
+
+  it('a failed import reports why, offers a retry and never offers deletion', async () => {
+    const legacy = mkLegacy({ post: vi.fn(async () => { throw new Error('Cannot reach the Lisbon server.'); }) });
+    await mount(mkApi({ legacy }, saved));
+    await click(btn("Import this browser's old data"));
+    expect(q('#legacy-notice').textContent).toContain('Cannot reach the Lisbon server.');
+    expect(btn("Import this browser's old data")).toBeTruthy();
+    expect(btn('Delete old data from this browser…')).toBeUndefined();
+  });
+
+  it('asks for the connection first and reads nothing without it', async () => {
+    const legacy = mkLegacy();
+    await mount(mkApi({ legacy }));
+    await click(btn("Import this browser's old data"));
+    expect(legacy.read).not.toHaveBeenCalled();
+    expect(q('#legacy-notice').textContent).toContain('server URL and token');
+  });
+});
+
+describe('browserClientId', () => {
+  it('uses the stored id and never asks or generates', async () => {
+    const ask = vi.fn();
+    expect(await browserClientId(async () => 'stored', ask)).toBe('stored');
+    expect(ask).not.toHaveBeenCalled();
+  });
+  it('asks the background when none is stored', async () => {
+    expect(await browserClientId(async () => undefined, async () => ({ ok: true, clientId: 'from-bg' }))).toBe('from-bg');
+    await expect(browserClientId(async () => undefined, async () => ({ ok: false, error: 'no' }))).rejects.toThrow('no');
   });
 });

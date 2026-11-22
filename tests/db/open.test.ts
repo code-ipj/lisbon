@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { connect } from '@tursodatabase/database';
-import { openDb } from '../../src/core/db/db-worker';
+import { openDb } from '../../src/core/db/db';
 
 describe('openDb', () => {
   it('creates a table, inserts a row, and all() returns it', async () => {

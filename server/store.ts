@@ -2,13 +2,15 @@ import { access, constants, lstat, mkdir, open, realpath, stat } from 'node:fs/p
 import { basename, dirname, isAbsolute, normalize, resolve } from 'node:path';
 import * as q from '../src/core/db/queries';
 import { migrate } from '../src/core/db/schema';
-import type { Store } from '../src/core/store/types';
+import type { ImportResult, ImportRows, Store } from '../src/core/store/types';
 import { loadConfig, saveConfig, type Config, type ConfigEnv } from './config';
 import { openNodeDb, type NodeDb } from './db';
 
 export interface ServerStore extends Store {
   getDbPath(): string;
   setDbPath(path: string): Promise<void>;
+  /** One-time import of a browser's legacy data (transactional, idempotent per natural key). */
+  importRows(rows: ImportRows, clientId: string): Promise<ImportResult>;
   close(): Promise<void>;
 }
 
@@ -88,6 +90,7 @@ export async function createStore(opts: {
     listReminders: () => run(() => q.listReminders(db)),
     openSessions: (clientId) => run(() => q.openSessions(db, clientId)),
     openReminders: (clientId) => run(() => q.openReminders(db, clientId)),
+    importRows: (rows, clientId) => run(() => q.importRows(db, rows, clientId)),
     getDbPath: () => dbPath,
     close: () => run(() => db.close()),
     setDbPath: (path) =>

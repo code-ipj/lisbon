@@ -1,5 +1,4 @@
-// Owns the Turso database. Exactly one context (Chrome: offscreen document's
-// worker; Firefox: background page's worker) may open the file.
+// Thin wrapper over a Turso connection (the server opens it with the native Node binding).
 
 export type Params = unknown[];
 
@@ -23,9 +22,9 @@ interface TursoConnection {
 export type ConnectFn = (path: string) => Promise<TursoConnection>;
 
 export interface OpenOptions {
-  path?: string;
-  /** Injected in Node tests (@tursodatabase/database). Defaults to the WASM build. */
-  connect?: ConnectFn;
+  path: string;
+  /** The Turso `connect` (server: native @tursodatabase/database). */
+  connect: ConnectFn;
 }
 
 async function safeClose(stmt: TursoStatement): Promise<void> {
@@ -36,13 +35,8 @@ async function safeClose(stmt: TursoStatement): Promise<void> {
   }
 }
 
-export const DB_PATH = 'lisbon.db';
-
-export async function openDb(opts: OpenOptions = {}): Promise<Db> {
-  const path = opts.path ?? DB_PATH;
-  const connect: ConnectFn =
-    opts.connect ?? ((await import('@tursodatabase/database-wasm')).connect as unknown as ConnectFn);
-  const conn = await connect(path);
+export async function openDb(opts: OpenOptions): Promise<Db> {
+  const conn = await opts.connect(opts.path);
   return {
     async exec(sql, params) {
       if (params && params.length) {

@@ -363,3 +363,77 @@ describe('requestId', () => {
     }
   });
 });
+
+describe('importRows', () => {
+  const isess = (o = {}) => ({ url: 'https://a.com/x', domain: 'a.com', title: 'A', startTs: 10, endTs: 20, ...o });
+  const irem = (o = {}) => ({
+    targetUrl: 'https://a.com', goalMs: 1000, awayMs: 500, createdTs: 10, endedTs: 30, focusedMs: 900, achieved: true, ...o,
+  });
+  const imp = async (rows: unknown, clientId: unknown = 'legacy-c') => rpc('importRows', [rows, clientId]);
+
+  it('importing the same rows twice yields no duplicates', async () => {
+    const rows = { sessions: [isess(), isess({ startTs: 30, endTs: 40 })], reminders: [irem()] };
+    const a = await (await imp(rows)).json();
+    expect(a).toEqual({ ok: true, result: { inserted: 3, skipped: 0 } });
+    const b = await (await imp(rows)).json();
+    expect(b).toEqual({ ok: true, result: { inserted: 0, skipped: 3 } });
+    const s = await (await rpc('sessionsInRange', [0, 100])).json();
+    expect(s.result).toHaveLength(2);
+    expect(s.result[0]).toMatchObject({ url: 'https://a.com/x', startTs: 10, endTs: 20 });
+    const r = await (await rpc('listReminders', [])).json();
+    expect(r.result).toHaveLength(1);
+    expect(r.result[0]).toMatchObject({ achieved: true, focusedMs: 900, endedTs: 30 });
+  });
+
+  it('the natural key is per client and does not block live inserts', async () => {
+    const rows = { sessions: [isess()], reminders: [irem()] };
+    expect((await (await imp(rows, 'c-a')).json()).result).toEqual({ inserted: 2, skipped: 0 });
+    expect((await (await imp(rows, 'c-b')).json()).result).toEqual({ inserted: 2, skipped: 0 });
+    // A live insert with the same start/url is still accepted.
+    expect((await rpc('insertSession', [{ ...isess(), clientId: 'c-a' }])).status).toBe(200);
+    expect((await (await rpc('sessionsInRange', [0, 100])).json()).result).toHaveLength(3);
+  });
+
+  it('imported rows belong to the client and are never open', async () => {
+    await imp({ sessions: [isess()], reminders: [irem()] }, 'c-a');
+    expect((await (await rpc('openSessions', ['c-a'])).json()).result).toEqual([]);
+    expect((await (await rpc('openReminders', ['c-a'])).json()).result).toEqual([]);
+  });
+
+  it('rejects invalid input with 400 and imports nothing', async () => {
+    const bad: unknown[][] = [
+      [],
+      [{ sessions: [], reminders: [] }],
+      [{ sessions: [] }, 'c'],
+      [{ sessions: 'x', reminders: [] }, 'c'],
+      [{ sessions: [], reminders: [] }, ''],
+      [{ sessions: [isess({ endTs: null })], reminders: [] }, 'c'],
+      [{ sessions: [isess({ endTs: 5 })], reminders: [] }, 'c'],
+      [{ sessions: [isess({ url: 'x'.repeat(4097) })], reminders: [] }, 'c'],
+      [{ sessions: [isess(), isess({ startTs: -1 })], reminders: [] }, 'c'],
+      [{ sessions: [], reminders: [irem({ endedTs: null })] }, 'c'],
+      [{ sessions: [], reminders: [irem({ goalMs: 0 })] }, 'c'],
+      [{ sessions: [], reminders: [irem({ achieved: 1 })] }, 'c'],
+      [{ sessions: Array.from({ length: 5001 }, () => 1), reminders: [] }, 'c'],
+    ];
+    for (const args of bad) {
+      const r = await rpc('importRows', args);
+      expect(r.status, JSON.stringify(args).slice(0, 80)).toBe(400);
+    }
+    expect((await (await rpc('sessionsInRange', [0, 1e15])).json()).result).toEqual([]);
+  });
+
+  it('a failing row rolls back the whole request', async () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const orig = store.importRows.bind(store);
+    // Bad row passes HTTP validation but fails in the database (NOT NULL title).
+    const r = await store
+      .importRows({ sessions: [isess(), { ...isess({ startTs: 99 }), title: null as unknown as string }], reminders: [] }, 'c')
+      .catch((e: unknown) => e);
+    expect(r).toBeInstanceOf(Error);
+    expect(await store.sessionsInRange(0, 1000)).toEqual([]);
+    // Store still usable afterwards.
+    expect(await orig({ sessions: [isess()], reminders: [] }, 'c')).toEqual({ inserted: 1, skipped: 0 });
+    spy.mockRestore();
+  });
+});

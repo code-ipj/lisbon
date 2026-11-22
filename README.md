@@ -74,11 +74,10 @@ The service records the absolute path of the built file and of the Node binary. 
 ## Architecture
 
 - `src/background`: the service worker. Listens to tabs, windows, idle and alarms, feeds the tracker and reminder state machines (`src/core`), and raises desktop notifications. A 30 s heartbeat alarm persists progress; a 1 min alarm ticks reminders.
-- `src/offscreen`: an offscreen document that is the single owner of the database. The database is Turso (`@tursodatabase/database-wasm` 0.8.4) on OPFS.
-- `src/ui`: the popup and dashboard (Preact, uPlot). They never open the database; they send messages.
-- `src/core/db`: a queueing client plus an owner-side handler. Requests are messages (`target: 'lisbon-db'`); the client queues until the owner is ready and retries.
-
-Why a single DB owner: the WASM database holds an exclusive OPFS file and a service worker is killed after ~30 s idle, while pages open and close at will. One long-lived document owning the database, reached by message passing, avoids concurrent writers and lets the worker die and wake without losing the connection.
+- `server/`: the local Lisbon server (Node, native Turso `@tursodatabase/database`), the single writer of the database file, reached over HTTP RPC on 127.0.0.1 with a token.
+- `src/ui`: the popup, dashboard and settings pages (Preact, uPlot). They read from the server and send messages to the background; they never write the offline buffer.
+- `src/core/store`: the RPC client with its offline buffer, settings, and the one-time import of the Lisbon 0.1 in-browser database (`import.ts`, read with the small SQLite-format reader in `legacy-sqlite.ts`; Chrome only, from the settings page).
+- `src/core/db`: schema and queries, used by the server.
 
 ## Privacy
 

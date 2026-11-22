@@ -79,3 +79,29 @@ export function confirmText(from: string | null, to: string): { title: string; b
     ],
   };
 }
+
+const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString('en-US')} ${n === 1 ? one : many}`;
+
+/** Result notice of a legacy import. */
+export function importNotice(r: { inserted: number; skipped: number; open: number; invalid: number }): Notice {
+  const parts: string[] = [];
+  if (r.skipped) parts.push(`${plural(r.skipped, 'row')} were already on the server and were skipped.`);
+  if (r.open) parts.push(`${plural(r.open, 'unfinished session or reminder', 'unfinished sessions or reminders')} had no end time and were not imported.`);
+  if (r.invalid) parts.push(`${plural(r.invalid, 'damaged row')} could not be read and were not imported.`);
+  return {
+    tone: 'ok',
+    title: r.inserted ? `Imported ${plural(r.inserted, 'row')} from this browser` : 'Nothing new to import',
+    body: parts.join(' ') || undefined,
+  };
+}
+
+/** Text of the confirmation before deleting the legacy in-browser database. */
+export function deleteLegacyText(files: readonly string[]): { title: string; body: string[] } {
+  return {
+    title: 'Delete the old database from this browser?',
+    body: [
+      `This permanently deletes ${files.join(' and ')} from this browser's Lisbon extension storage: the history Lisbon 0.1 kept inside Chrome.`,
+      'What you imported stays on the Lisbon server. This cannot be undone.',
+    ],
+  };
+}

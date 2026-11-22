@@ -29,3 +29,33 @@ export interface KvStorage {
   get(key: string): Promise<unknown>;
   set(key: string, value: unknown): Promise<void>;
 }
+
+/** A closed session exported from the legacy in-browser database. */
+export interface ImportSession {
+  url: string;
+  domain: string;
+  title: string;
+  startTs: number;
+  endTs: number;
+}
+/** An ended reminder exported from the legacy in-browser database. */
+export interface ImportReminder {
+  targetUrl: string;
+  goalMs: number;
+  awayMs: number;
+  createdTs: number;
+  endedTs: number;
+  focusedMs: number;
+  achieved: boolean | null;
+}
+export interface ImportRows {
+  sessions: ImportSession[];
+  reminders: ImportReminder[];
+}
+/** `inserted` new rows; `skipped` rows already imported earlier (same natural key and client). */
+export interface ImportResult {
+  inserted: number;
+  skipped: number;
+}
+/** Per-request cap on each array (the 1 MiB body limit is usually reached first). */
+export const MAX_IMPORT_ROWS = 5000;

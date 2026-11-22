@@ -21,3 +21,7 @@
 @media (max-width: 480px) { .inline { flex-direction: column; } }
 .field > p { margin: 0; }
 #confirm-body { display: grid; gap: 6px; }
+button.danger { background: var(--bad-bg); color: var(--bad); border-color: var(--bad); font-weight: 600; }
+button.danger:hover { filter: brightness(1.08); }
+#legacy-confirm-body { display: grid; gap: 6px; }
+progress { width: 100%; height: 10px; accent-color: var(--accent); }

@@ -13,7 +13,6 @@
   },
   "dependencies": {
     "@tursodatabase/database": "0.8.4",
-    "@tursodatabase/database-wasm": "0.8.4",
     "preact": "11.2.0",
     "uplot": "1.6.32"
   },

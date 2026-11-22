@@ -40,14 +40,13 @@ export default defineConfig(({ mode }) => {
           build: {
             outDir: resolve(import.meta.dirname, 'dist', target),
             emptyOutDir: true,
-            target: 'esnext', // @tursodatabase/database-wasm uses top-level await
+            target: 'esnext',
             minify: false,
             rollupOptions: {
               input,
               output: { entryFileNames: '[name].js', chunkFileNames: 'chunks/[name]-[hash].js', assetFileNames: 'assets/[name]-[hash][extname]' },
             },
           },
-          worker: { format: 'es' as const },
         }
       : {}),
     test: { include: ['tests/**/*.test.{ts,tsx}'], root: import.meta.dirname },

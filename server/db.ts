@@ -1,5 +1,5 @@
 import { connect } from '@tursodatabase/database';
-import { openDb, type ConnectFn, type Db } from '../src/core/db/db-worker';
+import { openDb, type ConnectFn, type Db } from '../src/core/db/db';
 
 export type NodeDb = Db & { close(): Promise<void> };
 

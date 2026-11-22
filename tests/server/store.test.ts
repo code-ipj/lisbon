@@ -3,9 +3,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { connect } from '@tursodatabase/database';
-import { openDb, type Db } from '../../src/core/db/db-worker';
+import { openDb, type Db } from '../../src/core/db/db';
 import { migrate } from '../../src/core/db/schema';
-import { insertReminder, insertSession, openReminders, openSessions } from '../../src/core/db/queries';
+import { importRows, insertReminder, insertSession, openReminders, openSessions } from '../../src/core/db/queries';
 import { saveConfig, loadConfig, ConfigError } from '../../server/config';
 import { createStore } from '../../server/store';
 
@@ -218,5 +218,27 @@ describe('idempotent inserts (requestId)', () => {
     expect(await insertSession(old, sess({ clientId: 'a', requestId: 'x' }))).toBe(a);
     const r = await insertReminder(old, rem({ clientId: 'a', requestId: 'x' }));
     expect(await insertReminder(old, rem({ clientId: 'a', requestId: 'x' }))).toBe(r);
+  });
+});
+
+describe('import migration', () => {
+  it('upgrades a file without the imported column and enforces the natural key only on imported rows', async () => {
+    const db = await openDb({ path: ':memory:', connect });
+    await db.exec(`CREATE TABLE sessions (id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT NOT NULL, domain TEXT NOT NULL,
+      title TEXT NOT NULL, start_ts INTEGER NOT NULL, end_ts INTEGER, client_id TEXT, request_id TEXT)`);
+    await db.exec(`CREATE TABLE reminders (id INTEGER PRIMARY KEY AUTOINCREMENT, target_url TEXT NOT NULL, goal_ms INTEGER NOT NULL,
+      away_ms INTEGER NOT NULL, created_ts INTEGER NOT NULL, ended_ts INTEGER, focused_ms INTEGER NOT NULL DEFAULT 0, achieved INTEGER,
+      client_id TEXT, request_id TEXT)`);
+    // Pre-existing live duplicates must not break the migration.
+    await insertSession(db, sess({ clientId: 'a', endTs: 2 }));
+    await insertSession(db, sess({ clientId: 'a', endTs: 2 }));
+    await migrate(db);
+    await migrate(db); // idempotent
+    const cols = await db.all<{ name: string }>('PRAGMA table_info(reminders)');
+    expect(cols.map((c) => c.name)).toContain('imported');
+    const rows = { sessions: [{ url: 'https://a.com', domain: 'a.com', title: 'A', startTs: 1, endTs: 2 }], reminders: [] };
+    expect(await importRows(db, rows, 'a')).toEqual({ inserted: 1, skipped: 0 });
+    expect(await importRows(db, rows, 'a')).toEqual({ inserted: 0, skipped: 1 });
+    expect(await db.all('SELECT id FROM sessions')).toHaveLength(3);
   });
 });

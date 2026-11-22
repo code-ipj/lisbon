@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { MAX_IMPORT_ROWS } from '../src/core/store/types';
 import type { ServerStore } from './store';
 
 const MAX_BODY = 1024 * 1024;
@@ -72,6 +73,30 @@ const reqId = (o: Record<string, unknown>): { requestId?: string } => {
 const arity = (args: unknown[], min: number, max = min): void => {
   if (args.length < min || args.length > max) throw INVALID();
 };
+const boundedArray = (v: unknown): unknown[] => {
+  if (!Array.isArray(v) || v.length > MAX_IMPORT_ROWS) throw INVALID();
+  return v;
+};
+/** A closed interval: end present and not before start. */
+const closedEnd = (start: number, v: unknown): number => {
+  const end = num(v);
+  if (end < start) throw INVALID();
+  return end;
+};
+const importSession = (o: unknown) => {
+  if (!isObj(o)) throw INVALID();
+  const startTs = num(o.startTs);
+  return { url: str(o.url), domain: str(o.domain), title: str(o.title), startTs, endTs: closedEnd(startTs, o.endTs) };
+};
+const importReminder = (o: unknown) => {
+  if (!isObj(o)) throw INVALID();
+  if (o.achieved !== null && typeof o.achieved !== 'boolean') throw INVALID();
+  const createdTs = num(o.createdTs);
+  return {
+    targetUrl: str(o.targetUrl), goalMs: posNum(o.goalMs), awayMs: posNum(o.awayMs), createdTs,
+    endedTs: closedEnd(createdTs, o.endedTs), focusedMs: num(o.focusedMs), achieved: o.achieved,
+  };
+};
 
 type Validator = (args: unknown[]) => unknown[];
 const validators: Record<string, Validator> = {
@@ -120,6 +145,14 @@ const validators: Record<string, Validator> = {
   openReminders: (a) => {
     arity(a, 1);
     return [clientId(a[0])];
+  },
+  importRows: (a) => {
+    arity(a, 2);
+    const rows = a[0];
+    if (!isObj(rows)) throw INVALID();
+    const sessions = boundedArray(rows.sessions).map(importSession);
+    const reminders = boundedArray(rows.reminders).map(importReminder);
+    return [{ sessions, reminders }, clientId(a[1])];
   },
 };
 

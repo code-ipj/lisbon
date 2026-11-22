@@ -3,6 +3,8 @@ import { getSettings, setSettings } from '../../core/store/settings';
 import { TOKEN_COMMAND } from '../ConnectionBanner';
 import { changeDbPath, checkHealth, openDashboard, type Conn } from '../data';
 import { ThemeToggle } from '../ThemeToggle';
+import { LegacyImport, chromeLegacy, type LegacyApi } from './LegacyImport';
+import { NoticeView } from './Notice';
 import {
   DEFAULT_ORIGIN, checkForm, confirmText, healthNotice, pathNotice, permissionPattern,
   type Notice, type SettingsForm,
@@ -17,6 +19,8 @@ export interface SettingsApi {
   openDashboard(): void;
   /** False on Firefox, which does not support ports in match patterns. */
   portsInPatterns?: boolean;
+  /** Legacy in-browser data import (Chrome only); null/undefined hides it. */
+  legacy?: LegacyApi | null;
 }
 
 export const chromeApi: SettingsApi = {
@@ -32,21 +36,8 @@ export const chromeApi: SettingsApi = {
   fetch: (...a) => globalThis.fetch(...a),
   openDashboard,
   portsInPatterns: __TARGET__ !== 'firefox',
+  legacy: __TARGET__ === 'chrome' ? chromeLegacy : null,
 };
-
-function NoticeView({ n, id }: { n: Notice | null; id: string }) {
-  // Always mounted so screen readers announce changes; tone drives colour and an explicit word.
-  return (
-    <div id={id} class="notice-slot" role={n?.tone === 'bad' ? 'alert' : 'status'} aria-live={n?.tone === 'bad' ? 'assertive' : 'polite'}>
-      {n && (
-        <div class={`notice ${n.tone}`} data-tone={n.tone}>
-          <strong>{n.title}</strong>
-          {n.body && <p>{n.body}</p>}
-        </div>
-      )}
-    </div>
-  );
-}
 
 export function App({ api = chromeApi }: { api?: SettingsApi }) {
   const [form, setForm] = useState<SettingsForm>({ url: DEFAULT_ORIGIN, token: '' });
@@ -260,6 +251,8 @@ export function App({ api = chromeApi }: { api?: SettingsApi }) {
         )}
         <NoticeView n={pathNoticeState} id="path-notice" />
       </form>
+
+      {api.legacy && <LegacyImport api={api.legacy} getConn={validated} fetch={api.fetch} disabled={busy !== null} />}
     </div>
   );
 }

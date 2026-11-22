@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { connect } from '@tursodatabase/database';
-import { openDb, type Db } from '../../src/core/db/db-worker';
+import { openDb, type Db } from '../../src/core/db/db';
 import { migrate } from '../../src/core/db/schema';
 import {
   closeSession,

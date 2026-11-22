@@ -1,5 +1,6 @@
-import type { Db } from './db-worker';
+import type { Db } from './db';
 import type { Reminder, Session } from '../types';
+import type { ImportResult, ImportRows } from '../store/types';
 
 interface SessionRow { id: number; url: string; domain: string; title: string; start_ts: number; end_ts: number | null }
 interface ReminderRow {
@@ -113,4 +114,41 @@ export async function openReminders(db: Db, clientId: string): Promise<Reminder[
     createdTs: num(r.created_ts), endedTs: numOrNull(r.ended_ts), focusedMs: num(r.focused_ms),
     achieved: r.achieved == null ? null : num(r.achieved) !== 0, clientId,
   }));
+}
+
+/**
+ * Legacy import, one transaction per call. Rows are marked `imported = 1` and are idempotent per
+ * natural key (sessions: client_id, start_ts, url; reminders: client_id, created_ts, target_url):
+ * a row seen before is counted as skipped. Callers must serialise (the server store's queue does).
+ */
+export async function importRows(db: Db, rows: ImportRows, clientId: string): Promise<ImportResult> {
+  let inserted = 0;
+  let skipped = 0;
+  const count = (r: unknown[]) => (r.length > 0 ? inserted++ : skipped++);
+  await db.exec('BEGIN');
+  try {
+    for (const s of rows.sessions) {
+      count(await db.all(
+        `INSERT INTO sessions (url, domain, title, start_ts, end_ts, client_id, imported) VALUES (?, ?, ?, ?, ?, ?, 1)
+         ON CONFLICT DO NOTHING RETURNING id`,
+        [s.url, s.domain, s.title, s.startTs, s.endTs, clientId],
+      ));
+    }
+    for (const r of rows.reminders) {
+      count(await db.all(
+        `INSERT INTO reminders (target_url, goal_ms, away_ms, created_ts, ended_ts, focused_ms, achieved, client_id, imported)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1) ON CONFLICT DO NOTHING RETURNING id`,
+        [r.targetUrl, r.goalMs, r.awayMs, r.createdTs, r.endedTs, r.focusedMs, r.achieved == null ? null : r.achieved ? 1 : 0, clientId],
+      ));
+    }
+    await db.exec('COMMIT');
+  } catch (e) {
+    try {
+      await db.exec('ROLLBACK');
+    } catch {
+      /* keep the original error */
+    }
+    throw e;
+  }
+  return { inserted, skipped };
 }

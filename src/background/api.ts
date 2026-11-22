@@ -8,7 +8,9 @@ export type BgRequest =
   | { target: typeof BG_MESSAGE_TARGET; type: 'reminder:cancel' }
   | { target: typeof BG_MESSAGE_TARGET; type: 'reminder:status' }
   /** Shared-store connection state and whether buffered writes are waiting. */
-  | { target: typeof BG_MESSAGE_TARGET; type: 'status' };
+  | { target: typeof BG_MESSAGE_TARGET; type: 'status' }
+  /** This browser's clientId (created by the background if it does not exist yet). */
+  | { target: typeof BG_MESSAGE_TARGET; type: 'clientId' };
 
 export interface ReminderStatus {
   id: number;
@@ -20,7 +22,7 @@ export interface ReminderStatus {
 }
 
 export type BgResponse =
-  | { ok: true; reminder?: ReminderStatus | null; status?: ConnectionStatus; pending?: boolean }
+  | { ok: true; reminder?: ReminderStatus | null; status?: ConnectionStatus; pending?: boolean; clientId?: string }
   | { ok: false; error: string };
 
 export function isBgRequest(m: unknown): m is BgRequest {
