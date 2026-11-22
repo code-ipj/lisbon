@@ -28,6 +28,14 @@ export interface OpenOptions {
   connect?: ConnectFn;
 }
 
+async function safeClose(stmt: TursoStatement): Promise<void> {
+  try {
+    await stmt.close?.();
+  } catch {
+    // never mask the original error
+  }
+}
+
 export const DB_PATH = 'lisbon.db';
 
 export async function openDb(opts: OpenOptions = {}): Promise<Db> {
@@ -42,7 +50,7 @@ export async function openDb(opts: OpenOptions = {}): Promise<Db> {
         try {
           await stmt.run(...params);
         } finally {
-          await stmt.close?.();
+          await safeClose(stmt);
         }
       } else await conn.exec(sql);
     },
@@ -51,7 +59,7 @@ export async function openDb(opts: OpenOptions = {}): Promise<Db> {
       try {
         return (await stmt.all(...(params ?? []))) as T[];
       } finally {
-        await stmt.close?.();
+        await safeClose(stmt);
       }
     },
     close: () => conn.close(),

@@ -47,6 +47,31 @@ describe('sessions', () => {
     const rows = await sessionsInRange(db, 100, 200);
     expect(rows.map((r) => r.id)).toEqual([openBefore, overlapStart, inside, open]);
   });
+
+  it('range is half-open [from,to): end_ts=from and start_ts=to excluded', async () => {
+    await insertSession(db, sess({ startTs: 0, endTs: 100 }));
+    await insertSession(db, sess({ startTs: 200, endTs: 300 }));
+    const ok = await insertSession(db, sess({ startTs: 199, endTs: 201 }));
+    const rows = await sessionsInRange(db, 100, 200);
+    expect(rows.map((r) => r.id)).toEqual([ok]);
+  });
+
+  it('concurrent inserts return their own ids', async () => {
+    const ids = await Promise.all([1, 2, 3, 4, 5].map((n) => insertSession(db, sess({ title: `t${n}`, startTs: n }))));
+    expect(new Set(ids).size).toBe(5);
+    const rows = await sessionsInRange(db, 0, 1000);
+    ids.forEach((id, i) => expect(rows.find((r) => r.id === id)!.title).toBe(`t${i + 1}`));
+  });
+
+  it('closeSession on a missing id does not throw', async () => {
+    await expect(closeSession(db, 9999, 5)).resolves.toBeUndefined();
+  });
+
+  it('migrate keeps existing rows', async () => {
+    const id = await insertSession(db, sess());
+    await migrate(db);
+    expect((await sessionsInRange(db, 0, 1000)).map((r) => r.id)).toEqual([id]);
+  });
 });
 
 describe('reminders', () => {
@@ -61,6 +86,12 @@ describe('reminders', () => {
     const list = await listReminders(db);
     expect(list.map((r) => r.id)).toEqual([b, a]);
     expect(list[0]).toEqual({ id: b, targetUrl: 'https://a.com', goalMs: 1000, awayMs: 500, createdTs: 20, endedTs: null, focusedMs: 0, achieved: null });
+  });
+
+  it('round-trips achieved true/false/null and concurrent ids', async () => {
+    const ids = await Promise.all([true, false, null].map((a, i) => insertReminder(db, rem({ achieved: a, createdTs: i }))));
+    const by = Object.fromEntries((await listReminders(db)).map((r) => [r.id, r]));
+    expect([by[ids[0]].achieved, by[ids[1]].achieved, by[ids[2]].achieved]).toEqual([true, false, null]);
   });
 
   it('completeReminder records achieved, focusedMs and endedTs', async () => {

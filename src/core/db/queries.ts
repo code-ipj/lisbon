@@ -10,27 +10,26 @@ interface ReminderRow {
 const num = (v: unknown): number => Number(v);
 const numOrNull = (v: unknown): number | null => (v == null ? null : Number(v));
 
-async function lastId(db: Db): Promise<number> {
-  const rows = await db.all<{ id: number | bigint }>('SELECT last_insert_rowid() AS id');
+async function insertReturningId(db: Db, sql: string, params: unknown[]): Promise<number> {
+  const rows = await db.all<{ id: number | bigint }>(`${sql} RETURNING id`, params);
   return num(rows[0].id);
 }
 
 export async function insertSession(db: Db, s: Session): Promise<number> {
-  await db.exec('INSERT INTO sessions (url, domain, title, start_ts, end_ts) VALUES (?, ?, ?, ?, ?)', [
+  return insertReturningId(db, 'INSERT INTO sessions (url, domain, title, start_ts, end_ts) VALUES (?, ?, ?, ?, ?)', [
     s.url, s.domain, s.title, s.startTs, s.endTs,
   ]);
-  return lastId(db);
 }
 
 export async function closeSession(db: Db, id: number, endTs: number): Promise<void> {
   await db.exec('UPDATE sessions SET end_ts = ? WHERE id = ?', [endTs, id]);
 }
 
-/** Sessions overlapping [from, to], including open sessions (null end_ts). */
+/** Sessions overlapping the half-open range [from, to), including open sessions (null end_ts). */
 export async function sessionsInRange(db: Db, from: number, to: number): Promise<Session[]> {
   const rows = await db.all<SessionRow>(
     `SELECT id, url, domain, title, start_ts, end_ts FROM sessions
-     WHERE start_ts <= ? AND (end_ts IS NULL OR end_ts >= ?)
+     WHERE start_ts < ? AND (end_ts IS NULL OR end_ts > ?)
      ORDER BY start_ts, id`,
     [to, from],
   );
@@ -41,12 +40,12 @@ export async function sessionsInRange(db: Db, from: number, to: number): Promise
 }
 
 export async function insertReminder(db: Db, r: Reminder): Promise<number> {
-  await db.exec(
+  return insertReturningId(
+    db,
     `INSERT INTO reminders (target_url, goal_ms, away_ms, created_ts, ended_ts, focused_ms, achieved)
      VALUES (?, ?, ?, ?, ?, ?, ?)`,
     [r.targetUrl, r.goalMs, r.awayMs, r.createdTs, r.endedTs, r.focusedMs, r.achieved == null ? null : r.achieved ? 1 : 0],
   );
-  return lastId(db);
 }
 
 export async function completeReminder(
