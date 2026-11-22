@@ -4,7 +4,7 @@ export type Period = 'day' | 'week' | 'month';
 export type Bucket = 'hour' | 'day';
 export interface Range { from: number; to: number }
 export interface DomainRow { domain: string; ms: number; visits: number }
-export interface UrlRow { url: string; title: string; ms: number; visits: number }
+export interface UrlRow { url: string; title: string; ms: number; visits: number; lastTs: number }
 export interface TimelineBucket { start: number; ms: number }
 
 /** Local-time, half-open [from, to) range containing `now`. Weeks start Monday. */
@@ -26,22 +26,38 @@ export function rangeFor(period: Period, now: number | Date): Range {
   return { from: new Date(y, m, 1).getTime(), to: new Date(y, m + 1, 1).getTime() };
 }
 
-/** Overlap of a session with [from, to) in ms; open sessions end at `now`. */
-function overlap(s: Session, now: number, range?: Range): number {
-  let a = s.startTs;
-  let b = s.endTs ?? now;
-  if (range) {
-    a = Math.max(a, range.from);
-    b = Math.min(b, range.to);
-  }
-  return b > a ? b - a : 0;
+/**
+ * Clipped overlap of a session with [from, to) in ms, or null when the session does not belong
+ * to the range at all. Open sessions end at `now`.
+ *
+ * A zero-length session (a view that opened and closed within one millisecond, or one that has
+ * just opened) still belongs to the range when its instant is inside it: it counts as a visit
+ * with 0 ms, so a short view is never invisible.
+ */
+function overlap(s: Session, now: number, range?: Range): number | null {
+  const a = s.startTs;
+  const b = s.endTs ?? now;
+  if (b < a) return null; // corrupt (end before start)
+  if (b === a) return !range || (a >= range.from && a < range.to) ? 0 : null;
+  const lo = range ? Math.max(a, range.from) : a;
+  const hi = range ? Math.min(b, range.to) : b;
+  return hi > lo ? hi - lo : null;
+}
+
+/**
+ * Link identity: the URL with its #fragment removed; scheme, host, path and query stay.
+ * Sessions of the same link merge into one row even across tabs, revisits and #anchors.
+ */
+export function linkKey(url: string): string {
+  const i = url.indexOf('#');
+  return i < 0 ? url : url.slice(0, i);
 }
 
 export function byDomain(sessions: Session[], now: number, range?: Range): DomainRow[] {
   const map = new Map<string, DomainRow>();
   for (const s of sessions) {
     const ms = overlap(s, now, range);
-    if (ms <= 0) continue;
+    if (ms === null) continue;
     const row = map.get(s.domain) ?? { domain: s.domain, ms: 0, visits: 0 };
     row.ms += ms;
     row.visits += 1;
@@ -50,22 +66,25 @@ export function byDomain(sessions: Session[], now: number, range?: Range): Domai
   return sortRows([...map.values()], 'ms', 'desc');
 }
 
+/** One row per link (see linkKey). Title is the latest non-empty one; lastTs is the latest session end (now if open). */
 export function byUrl(sessions: Session[], now: number, range?: Range): UrlRow[] {
-  const map = new Map<string, UrlRow & { latest: number }>();
+  const map = new Map<string, UrlRow & { titleAt: number }>();
   for (const s of sessions) {
     const ms = overlap(s, now, range);
-    if (ms <= 0) continue;
-    const row = map.get(s.url) ?? { url: s.url, title: s.title, ms: 0, visits: 0, latest: -Infinity };
+    if (ms === null) continue;
+    const key = linkKey(s.url);
+    const row = map.get(key) ?? { url: key, title: '', ms: 0, visits: 0, lastTs: -Infinity, titleAt: -Infinity };
     row.ms += ms;
     row.visits += 1;
-    if (s.startTs >= row.latest) {
-      row.latest = s.startTs;
+    row.lastTs = Math.max(row.lastTs, s.endTs ?? now);
+    if (s.title && s.startTs >= row.titleAt) {
+      row.titleAt = s.startTs;
       row.title = s.title;
     }
-    map.set(s.url, row);
+    map.set(key, row);
   }
   return sortRows(
-    [...map.values()].map(({ latest: _l, ...r }) => r),
+    [...map.values()].map(({ titleAt: _t, ...r }) => r),
     'ms',
     'desc',
   );

@@ -57,6 +57,15 @@ describe('sessions', () => {
     expect(rows.map((r) => r.id)).toEqual([ok]);
   });
 
+  it('a zero-length session (start == end) inside the range is returned; at to or before from it is not', async () => {
+    const inside = await insertSession(db, sess({ startTs: 150, endTs: 150 }));
+    const atFrom = await insertSession(db, sess({ startTs: 100, endTs: 100 }));
+    await insertSession(db, sess({ startTs: 200, endTs: 200 }));
+    await insertSession(db, sess({ startTs: 99, endTs: 99 }));
+    const rows = await sessionsInRange(db, 100, 200);
+    expect(rows.map((r) => r.id)).toEqual([atFrom, inside]);
+  });
+
   it('concurrent inserts return their own ids', async () => {
     const ids = await Promise.all([1, 2, 3, 4, 5].map((n) => insertSession(db, sess({ title: `t${n}`, startTs: n }))));
     expect(new Set(ids).size).toBe(5);

@@ -29,9 +29,9 @@ export async function closeSession(db: Db, id: number, endTs: number): Promise<v
 export async function sessionsInRange(db: Db, from: number, to: number): Promise<Session[]> {
   const rows = await db.all<SessionRow>(
     `SELECT id, url, domain, title, start_ts, end_ts FROM sessions
-     WHERE start_ts < ? AND (end_ts IS NULL OR end_ts > ?)
+     WHERE start_ts < ? AND (end_ts IS NULL OR end_ts > ? OR start_ts >= ?)
      ORDER BY start_ts, id`,
-    [to, from],
+    [to, from, from],
   );
   return rows.map((r) => ({
     id: num(r.id), url: r.url, domain: r.domain, title: r.title,

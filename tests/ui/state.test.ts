@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { buildModel, initialView, queryArgs, reminderView, toggleSort, type ViewState } from '../../src/ui/dashboard/state';
+import { buildModel, initialView, queryArgs, reminderView, setMode, toggleSort, type ViewState } from '../../src/ui/dashboard/state';
 import { rangeFor } from '../../src/core/stats/stats';
-import { formatDuration } from '../../src/ui/format';
+import { formatDuration, formatSpent, isHttpUrl, shortUrl } from '../../src/ui/format';
 import { applyTheme, loadTheme, nextTheme, saveTheme } from '../../src/ui/theme';
 import type { Session } from '../../src/core/types';
 
@@ -25,6 +25,35 @@ describe('formatDuration', () => {
     expect(formatDuration(65 * 60_000)).toBe('1h 05m');
     expect(formatDuration(-5)).toBe('0s');
     expect(formatDuration(NaN)).toBe('0s');
+  });
+  it('shows <1s for a real but sub-second duration', () => {
+    expect(formatDuration(1)).toBe('<1s');
+    expect(formatDuration(999)).toBe('<1s');
+    expect(formatDuration(1000)).toBe('1s');
+  });
+  it('formatSpent: a counted visit never reads 0s', () => {
+    expect(formatSpent(0, 1)).toBe('<1s');
+    expect(formatSpent(0, 0)).toBe('0s');
+    expect(formatSpent(2500, 3)).toBe('2s');
+  });
+});
+
+describe('shortUrl / isHttpUrl', () => {
+  it('drops scheme, www and a bare trailing slash', () => {
+    expect(shortUrl('https://www.example.com/')).toBe('example.com');
+    expect(shortUrl('http://example.com/a/b?q=1')).toBe('example.com/a/b?q=1');
+  });
+  it('truncates with an ellipsis to max chars', () => {
+    const u = shortUrl('https://example.com/' + 'x'.repeat(100), 30);
+    expect(u).toHaveLength(30);
+    expect(u.endsWith('\u2026')).toBe(true);
+  });
+  it('only http(s) is linkable', () => {
+    expect(isHttpUrl('https://a.com/')).toBe(true);
+    expect(isHttpUrl('http://a.com/')).toBe(true);
+    expect(isHttpUrl('javascript:alert(1)')).toBe(false);
+    expect(isHttpUrl('chrome://extensions')).toBe(false);
+    expect(isHttpUrl('not a url')).toBe(false);
   });
 });
 
@@ -111,5 +140,55 @@ describe('theme', () => {
     expect(el.attrs['data-theme']).toBe('dark');
     applyTheme('system', el as unknown as HTMLElement);
     expect(el.attrs['data-theme']).toBeUndefined();
+  });
+});
+
+
+describe('link view model', () => {
+  const link = { ...initialView, mode: 'link' as const };
+  const ls = [
+    S('youtube.com', at(9), at(10), 'https://youtube.com/w?v=1', 'Cat video'),
+    S('youtube.com', at(11), at(11, 30), 'https://youtube.com/w?v=1#t=30', 'Cat video 2'),
+    S('youtube.com', at(11, 40), at(11, 50), 'https://youtube.com/w?v=2', 'Dog video'),
+    S('github.com', at(12), at(12, 10), 'https://github.com/a', 'Repo'),
+    S('github.com', at(13), at(13), 'https://github.com/a', 'Repo'), // zero-length
+  ];
+  it('defaults to the domain view', () => expect(initialView.mode).toBe('domain'));
+  it('one row per link (fragment merged), default sorted by time desc', () => {
+    const m = buildModel(ls, link, NOW);
+    expect(m.linkRows.map((r) => [r.url, r.ms, r.visits, r.title])).toEqual([
+      ['https://youtube.com/w?v=1', 90 * 60_000, 2, 'Cat video 2'],
+      ['https://youtube.com/w?v=2', 10 * 60_000, 1, 'Dog video'],
+      ['https://github.com/a', 10 * 60_000, 2, 'Repo'],
+    ]);
+    expect(m.totalMs).toBe(110 * 60_000);
+  });
+  it('sorts by title, visits and last visited, asc and desc', () => {
+    const urls = (v: ViewState) => buildModel(ls, v, NOW).linkRows.map((r) => r.url.split('/').pop());
+    expect(urls({ ...link, sortKey: 'title', sortDir: 'asc' })).toEqual(['w?v=1', 'w?v=2', 'a']);
+    expect(urls({ ...link, sortKey: 'visits', sortDir: 'desc' })[2]).toBe('w?v=2');
+    expect(urls({ ...link, sortKey: 'lastTs', sortDir: 'desc' })).toEqual(['a', 'w?v=2', 'w?v=1']);
+    expect(urls({ ...link, sortKey: 'lastTs', sortDir: 'asc' })).toEqual(['w?v=1', 'w?v=2', 'a']);
+  });
+  it('the text filter applies to the link view (URL or title)', () => {
+    expect(buildModel(ls, { ...link, filter: 'dog' }, NOW).linkRows.map((r) => r.url)).toEqual(['https://youtube.com/w?v=2']);
+    expect(buildModel(ls, { ...link, filter: 'github.com/a' }, NOW).linkRows).toHaveLength(1);
+  });
+  it('top links (bar chart) are the top N by time, independent of table sort', () => {
+    const m = buildModel(ls, { ...link, sortKey: 'title', sortDir: 'desc' }, NOW);
+    expect(m.topLinks[0].url).toBe('https://youtube.com/w?v=1');
+  });
+  it('the domain view is unchanged and counts the zero-length visit', () => {
+    const m = buildModel(ls, initialView, NOW);
+    expect(m.rows.map((r) => [r.domain, r.visits])).toEqual([['youtube.com', 3], ['github.com', 2]]);
+  });
+  it('setMode keeps a sort key valid in both views and resets one that is not', () => {
+    expect(setMode({ ...initialView, sortKey: 'ms', sortDir: 'asc' }, 'link')).toMatchObject({ mode: 'link', sortKey: 'ms', sortDir: 'asc' });
+    expect(setMode({ ...initialView, sortKey: 'domain', sortDir: 'asc' }, 'link')).toMatchObject({ mode: 'link', sortKey: 'ms', sortDir: 'desc' });
+    expect(setMode({ ...link, sortKey: 'lastTs', sortDir: 'asc' }, 'domain')).toMatchObject({ mode: 'domain', sortKey: 'ms', sortDir: 'desc' });
+  });
+  it('toggleSort: text columns start asc, lastTs starts desc', () => {
+    expect(toggleSort(link, 'title')).toMatchObject({ sortKey: 'title', sortDir: 'asc' });
+    expect(toggleSort(link, 'lastTs')).toMatchObject({ sortKey: 'lastTs', sortDir: 'desc' });
   });
 });

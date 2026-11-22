@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Session } from '../../src/core/types';
-import { byDomain, byUrl, filterSessions, rangeFor, sortRows, timeline } from '../../src/core/stats/stats';
+import { byDomain, byUrl, filterSessions, linkKey, rangeFor, sortRows, timeline } from '../../src/core/stats/stats';
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -86,15 +86,79 @@ describe('byUrl', () => {
       s('https://a.com/x', 20, 40, 'New'),
     ];
     expect(byUrl(ss, 100)).toEqual([
-      { url: 'https://a.com/x', title: 'New', ms: 30, visits: 2 },
-      { url: 'https://a.com/y', title: 'Y', ms: 5, visits: 1 },
+      { url: 'https://a.com/x', title: 'New', ms: 30, visits: 2, lastTs: 40 },
+      { url: 'https://a.com/y', title: 'Y', ms: 5, visits: 1, lastTs: 15 },
     ]);
   });
   it('clips to range and uses now for open sessions', () => {
     const ss = [s('https://a.com/x', 0, null)];
     expect(byUrl(ss, 50, { from: 10, to: 100 })).toEqual([
-      { url: 'https://a.com/x', title: 't', ms: 40, visits: 1 },
+      { url: 'https://a.com/x', title: 't', ms: 40, visits: 1, lastTs: 50 },
     ]);
+  });
+});
+
+describe('linkKey', () => {
+  it('drops the #fragment, keeps scheme/host/path/query', () => {
+    expect(linkKey('https://a.com/x?q=1#top')).toBe('https://a.com/x?q=1');
+    expect(linkKey('https://a.com/x#')).toBe('https://a.com/x');
+    expect(linkKey('https://a.com/x')).toBe('https://a.com/x');
+    expect(linkKey('https://a.com/x?q=1')).not.toBe(linkKey('https://a.com/x?q=2'));
+  });
+});
+
+describe('byUrl: per-link merging', () => {
+  it('merges sessions of the same link across tabs/revisits, and URLs differing only by #fragment', () => {
+    const ss = [
+      s('https://a.com/x', 0, 10, 'X'),
+      s('https://a.com/x#sec', 20, 25, 'X'),
+      s('https://a.com/x?q=1', 30, 40, 'X q'),
+      s('https://a.com/x', 50, 60, 'X'),
+    ];
+    const rows = byUrl(ss, 100);
+    expect(rows).toEqual([
+      { url: 'https://a.com/x', title: 'X', ms: 25, visits: 3, lastTs: 60 },
+      { url: 'https://a.com/x?q=1', title: 'X q', ms: 10, visits: 1, lastTs: 40 },
+    ]);
+  });
+  it('title is the latest non-empty one', () => {
+    const ss = [s('https://a.com/', 0, 5, 'Old'), s('https://a.com/', 10, 15, 'Newest'), s('https://a.com/', 20, 25, '')];
+    expect(byUrl(ss, 100)[0].title).toBe('Newest');
+  });
+  it('title falls back to empty when every session has none', () => {
+    expect(byUrl([s('https://a.com/', 0, 5, '')], 100)[0].title).toBe('');
+  });
+  it('lastTs is the end of the latest session; an open session is measured to now', () => {
+    expect(byUrl([s('https://a.com/', 0, 5), s('https://a.com/', 10, null)], 77)[0]).toMatchObject({ ms: 72, visits: 2, lastTs: 77 });
+  });
+  it('clips to the range and counts only overlapping sessions', () => {
+    const range = { from: 100, to: 200 };
+    const ss = [s('https://a.com/', 50, 120), s('https://a.com/', 190, 260), s('https://a.com/', 0, 100), s('https://a.com/', 200, 300)];
+    expect(byUrl(ss, 1000, range)).toEqual([{ url: 'https://a.com/', title: 't', ms: 30, visits: 2, lastTs: 260 }]);
+  });
+});
+
+describe('zero-length sessions are still visits (short views must show up)', () => {
+  const range = { from: 100, to: 200 };
+  it('byDomain and byUrl count a same-millisecond session with 0 ms', () => {
+    expect(byDomain([s('https://a.com/', 150, 150)], 1000, range)).toEqual([{ domain: 'a.com', ms: 0, visits: 1 }]);
+    expect(byUrl([s('https://a.com/', 150, 150)], 1000, range)).toEqual([{ url: 'https://a.com/', title: 't', ms: 0, visits: 1, lastTs: 150 }]);
+  });
+  it('they still sum ms with the other sessions', () => {
+    const ss = [s('https://a.com/', 150, 150), s('https://a.com/', 160, 180)];
+    expect(byDomain(ss, 1000, range)).toEqual([{ domain: 'a.com', ms: 20, visits: 2 }]);
+  });
+  it('a session that has just opened (open, start == now) is listed immediately with 0 ms', () => {
+    expect(byDomain([s('https://a.com/', 150, null)], 150, range)).toEqual([{ domain: 'a.com', ms: 0, visits: 1 }]);
+    expect(byUrl([s('https://a.com/', 150, null)], 150, range)[0]).toMatchObject({ ms: 0, visits: 1, lastTs: 150 });
+  });
+  it('zero-length at range.from is inside, at range.to is outside (half-open)', () => {
+    expect(byDomain([s('https://a.com/', 100, 100)], 1000, range)).toHaveLength(1);
+    expect(byDomain([s('https://a.com/', 200, 200)], 1000, range)).toEqual([]);
+    expect(byDomain([s('https://a.com/', 99, 99)], 1000, range)).toEqual([]);
+  });
+  it('without a range a zero-length session counts', () => {
+    expect(byDomain([s('https://a.com/', 5, 5)], 10)).toEqual([{ domain: 'a.com', ms: 0, visits: 1 }]);
   });
 });
 
