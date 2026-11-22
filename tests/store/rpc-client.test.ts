@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createBuffer } from '../../src/core/store/buffer';
 import { createRpcStore } from '../../src/core/store/rpc-client';
+import { settingsListenerCount } from '../../src/core/store/settings';
 import { StoreUnavailableError, type KvStorage } from '../../src/core/store/types';
 
 const TOKEN = 'secrettoken123';
@@ -603,6 +604,94 @@ describe('rpc store: idempotency and races', () => {
     expect(srv.state.closed).toEqual([[1, 1]]);
     expect(await store.status()).toBe('ok');
     expect(await store.hasPending()).toBe(false);
+  });
+});
+
+describe('rpc store: round 2', () => {
+  it.each([0, 1.5, NaN, -1.5, Infinity])('invalid id %s is dropped, never wedges the queue', async (bad) => {
+    const { srv, store, storage, onDrop } = setup();
+    srv.state.mode = 'down';
+    await store.insertSession(sess); // something pending so ordering matters
+    await expect(store.closeSession(bad, 1)).resolves.toBeUndefined();
+    await expect(store.completeReminder(bad, true, 1)).resolves.toBeUndefined();
+    expect(onDrop).toHaveBeenCalledTimes(2);
+    expect(await createBuffer(storage).size()).toBe(1);
+    srv.state.mode = 'up';
+    await store.flush();
+    expect(srv.calls.map((c) => c.method)).toEqual(['insertSession']);
+    expect(await createBuffer(storage).size()).toBe(0);
+  });
+
+  it('a pre-existing unsendable buffered entry is dropped on replay and the insert behind it still flows', async () => {
+    const { srv, store, storage, onDrop } = setup();
+    await storage.set('lisbon.buffer', {
+      entries: [
+        { seq: 1, op: 'closeSession', args: [0, 1] },
+        { seq: 2, op: 'insertSession', args: [{ ...sess, clientId: 'c1', requestId: 'r' }], tempId: -1 },
+      ],
+      seq: 2, temp: -1, idMap: {},
+    });
+    await store.flush();
+    expect(srv.calls.map((c) => c.method)).toEqual(['insertSession']);
+    expect(onDrop).toHaveBeenCalledTimes(1);
+    expect(await createBuffer(storage).size()).toBe(0);
+  });
+
+  it('dispose removes the settings listener; no growth across create/dispose', () => {
+    const before = settingsListenerCount();
+    for (let i = 0; i < 20; i++) {
+      const s = createRpcStore({ getSettings: async () => settings, fetch: fakeServer().fetch, buffer: createBuffer(mem()) });
+      expect(settingsListenerCount()).toBe(before + 1);
+      s.dispose();
+    }
+    expect(settingsListenerCount()).toBe(before);
+  });
+
+  it('dispose stops scheduled retries', async () => {
+    const { srv, store, sleeps, tick } = setup();
+    srv.state.mode = 'down';
+    await store.closeSession(1, 1);
+    store.dispose();
+    srv.state.mode = 'up';
+    await tick();
+    expect(srv.calls.length).toBe(0);
+    expect(sleeps.length).toBe(1);
+  });
+
+  it('storage failure while buffering never rejects; inserts get an unmapped negative id, later close is dropped', async () => {
+    const storage = mem();
+    const onDrop = vi.fn();
+    const srv = fakeServer();
+    srv.state.mode = 'down';
+    let fail = true;
+    const flaky: KvStorage = {
+      get: (k) => storage.get(k),
+      set: async (k, v) => {
+        if (fail) throw new Error('QUOTA_BYTES quota exceeded');
+        return storage.set(k, v);
+      },
+    };
+    const store = createRpcStore({
+      getSettings: async () => settings, fetch: srv.fetch, buffer: createBuffer(flaky, 5000, onDrop), onDrop, sleep: () => new Promise(() => {}),
+    });
+    const id = await store.insertSession(sess);
+    expect(id).toBeLessThan(0);
+    await expect(store.closeSession(5, 1)).resolves.toBeUndefined();
+    await expect(store.completeReminder(5, true, 1)).resolves.toBeUndefined();
+    expect(onDrop).toHaveBeenCalledTimes(3);
+    expect(String(onDrop.mock.calls[0][1])).toMatch(/storage failed/);
+    fail = false;
+    await expect(store.closeSession(id, 2)).resolves.toBeUndefined();
+    expect(onDrop).toHaveBeenCalledTimes(4); // orphan
+    expect(await createBuffer(storage).size()).toBe(0);
+  });
+
+  it('storage failure in route (empty buffer, server up) also resolves', async () => {
+    const onDrop = vi.fn();
+    const broken: KvStorage = { get: async () => { throw new Error('boom'); }, set: async () => { throw new Error('boom'); } };
+    const store = createRpcStore({ getSettings: async () => settings, fetch: fakeServer().fetch, buffer: createBuffer(broken), onDrop });
+    expect(await store.insertReminder(rem)).toBeLessThan(0);
+    await expect(store.closeSession(3, 1)).resolves.toBeUndefined();
   });
 });
 

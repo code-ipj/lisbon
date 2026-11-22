@@ -61,7 +61,7 @@ function sanitize(raw: unknown): State {
  * Persistent FIFO of pending writes. All operations are serialised so
  * read-modify-write cycles on the storage key never interleave.
  */
-export function createBuffer(storage: KvStorage, cap = 5000, onDrop?: DropHandler) {
+export function createBuffer(storage: KvStorage, cap = 5000, onDrop?: DropHandler, maxBytes = 4_000_000) {
   let lock: Promise<unknown> = Promise.resolve();
   const serial = <T>(fn: () => Promise<T>): Promise<T> => {
     const p = lock.then(fn, fn);
@@ -87,6 +87,13 @@ export function createBuffer(storage: KvStorage, cap = 5000, onDrop?: DropHandle
     s.entries.push(entry);
     const dropped: BufferEntry[] = [];
     while (s.entries.length > cap) dropped.push(s.entries.shift()!);
+    // Byte cap (chrome.storage quota): drop oldest until the serialized state fits.
+    let bytes = JSON.stringify(s).length;
+    while (bytes > maxBytes && s.entries.length > 0) {
+      const d = s.entries.shift()!;
+      dropped.push(d);
+      bytes -= JSON.stringify(d).length + 1;
+    }
     return { tempId: entry.tempId, dropped };
   }
 
@@ -118,7 +125,11 @@ export function createBuffer(storage: KvStorage, cap = 5000, onDrop?: DropHandle
         const a = [...args];
         const isInsert = op === 'insertSession' || op === 'insertReminder';
         let mustQueue = s.entries.length > 0;
-        if (!isInsert && typeof a[0] === 'number' && a[0] < 0) {
+        if (!isInsert && !(typeof a[0] === 'number' && Number.isSafeInteger(a[0]) && a[0] !== 0)) {
+          report({ seq: 0, op, args: a }, 'invalid id (not a non-zero integer); not buffered');
+          return { action: 'dropped' };
+        }
+        if (!isInsert && (a[0] as number) < 0) {
           const real = s.idMap[String(a[0])];
           if (real !== undefined) {
             a[0] = real;

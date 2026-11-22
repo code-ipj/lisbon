@@ -38,6 +38,8 @@ export type RpcStore = Store & {
   hasPending(): Promise<boolean>;
   /** Call after url/token changed (also triggered automatically by settings.setSettings in-process). */
   settingsChanged(): Promise<void>;
+  /** Remove the settings listener and stop scheduled retries. */
+  dispose(): void;
 };
 
 const BACKOFF_START = 1000;
@@ -76,6 +78,8 @@ export function createRpcStore(opts: RpcStoreOptions): RpcStore {
   };
   let flushing: Promise<void> | undefined;
   let retryPending = false;
+  let disposed = false;
+  let fallbackTemp = -1_000_000_000;
   let delay = BACKOFF_START;
 
   const drop = (e: BufferEntry, reason: string) => {
@@ -160,7 +164,7 @@ export function createRpcStore(opts: RpcStoreOptions): RpcStore {
     delay = Math.min(delay * 2, BACKOFF_MAX);
     void sleep(ms).then(() => {
       retryPending = false;
-      void flush();
+      if (!disposed) void flush();
     });
   }
 
@@ -199,6 +203,12 @@ export function createRpcStore(opts: RpcStoreOptions): RpcStore {
         await buffer.remove(entry.seq);
         continue;
       }
+      if (out.kind === 'blocked') {
+        // Permanent: an unsendable id can never succeed; never wedge the queue behind it.
+        drop(entry, 'unsendable id; dropped');
+        await buffer.remove(entry.seq);
+        continue;
+      }
       if (out.kind === 'unconfigured') return; // nothing to retry until settings change
       scheduleRetry();
       return;
@@ -226,7 +236,18 @@ export function createRpcStore(opts: RpcStoreOptions): RpcStore {
   // ---- writes ---------------------------------------------------------
 
   async function write(op: BufferOp, args: unknown[]): Promise<number | undefined> {
-    const decision = await buffer.route(op, args);
+    const isInsert = op === 'insertSession' || op === 'insertReminder';
+    // Storage failures (quota, ...) must never reject into the tracker.
+    const storageFailed = (e: unknown): number | undefined => {
+      drop({ seq: 0, op, args }, `buffer storage failed: ${e instanceof Error ? e.message : 'error'}`);
+      return isInsert ? --fallbackTemp : undefined; // unmapped: a later close for it is dropped as an orphan
+    };
+    let decision: Awaited<ReturnType<Buffer['route']>>;
+    try {
+      decision = await buffer.route(op, args);
+    } catch (e) {
+      return storageFailed(e);
+    }
     if (decision.action === 'dropped') return undefined;
     if (decision.action === 'queued') {
       kick();
@@ -239,7 +260,12 @@ export function createRpcStore(opts: RpcStoreOptions): RpcStore {
     }
     if (out.kind === 'invalid') throw new Error(`Invalid request rejected by server (${out.status})`);
     // Transient / unauthorized / unconfigured / blocked: keep the data, never throw.
-    const tmp = await buffer.push(op, decision.args);
+    let tmp: number | undefined;
+    try {
+      tmp = await buffer.push(op, decision.args);
+    } catch (e) {
+      return storageFailed(e);
+    }
     if (out.kind !== 'unconfigured') scheduleRetry();
     return tmp;
   }
@@ -283,7 +309,7 @@ export function createRpcStore(opts: RpcStoreOptions): RpcStore {
     delay = BACKOFF_START;
     await flush();
   }
-  onSettingsChanged(() => void settingsChanged());
+  const unsubscribe = onSettingsChanged(() => void settingsChanged());
 
   return {
     async insertSession(s) {
@@ -315,5 +341,9 @@ export function createRpcStore(opts: RpcStoreOptions): RpcStore {
     flush,
     hasPending: async () => (await buffer.size()) > 0,
     settingsChanged,
+    dispose() {
+      disposed = true;
+      unsubscribe();
+    },
   };
 }

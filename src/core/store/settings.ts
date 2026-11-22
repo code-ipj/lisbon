@@ -42,6 +42,9 @@ export function onSettingsChanged(cb: Listener): () => void {
   return () => listeners.delete(cb);
 }
 
+/** Test hook. */
+export const settingsListenerCount = (): number => listeners.size;
+
 export function createSettings(storage: KvStorage) {
   let lock: Promise<unknown> = Promise.resolve();
   const serial = <T>(fn: () => Promise<T>): Promise<T> => {

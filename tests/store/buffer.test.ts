@@ -100,6 +100,17 @@ describe('buffer', () => {
     expect(l[4999]!.args[0]).toBe(9999);
   });
 
+  it('byte cap drops the oldest entries and reports them', async () => {
+    const onDrop = vi.fn();
+    const b = createBuffer(mem(), 5000, onDrop, 2000);
+    for (let i = 0; i < 10; i++) await b.push('closeSession', [i + 1, 'x'.repeat(300)]);
+    const l = await b.list();
+    expect(l.length).toBeLessThan(10);
+    expect(l.at(-1)!.args[0]).toBe(10);
+    expect(onDrop.mock.calls.length).toBe(10 - l.length);
+    expect(JSON.stringify({ entries: l }).length).toBeLessThan(2000);
+  });
+
   it('concurrent pushes do not lose entries', async () => {
     const b = createBuffer(mem());
     await Promise.all(Array.from({ length: 20 }, (_, i) => b.push('closeSession', [i, i])));
