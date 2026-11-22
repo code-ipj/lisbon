@@ -238,3 +238,25 @@ describe('tracker', () => {
     expect(rows.map((r) => r.url)).toEqual(['https://a.com/', 'https://b.com/', 'https://c.com/']);
   });
 });
+
+describe('seed (startup state, no fake visits)', () => {
+  it('opens no session when seeded while blurred or idle', async () => {
+    for (const state of [{ focused: false, idle: false }, { focused: true, idle: true }]) {
+      const { rows, tracker } = setup();
+      await tracker.seed(tab('https://a.com/'), state);
+      expect(rows).toEqual([]);
+    }
+  });
+  it('opens exactly one session when seeded focused and active', async () => {
+    const { rows, tracker } = setup();
+    await tracker.seed(tab('https://a.com/'), { focused: true, idle: false });
+    expect(rows).toHaveLength(1);
+  });
+  it('a seeded blurred tab starts counting once focus returns', async () => {
+    const { rows, clock, tracker } = setup();
+    await tracker.seed(tab('https://a.com/'), { focused: false, idle: false });
+    clock.t = 2000;
+    await tracker.onTabActivated(tab('https://a.com/'));
+    expect(rows).toHaveLength(1);
+  });
+});

@@ -26,26 +26,37 @@ export interface DbClientOptions {
   ready: () => Promise<void>;
   /** Delay between readiness retries. Default 250 ms. */
   retryMs?: number;
+  /** Readiness attempts before giving up and rejecting queued requests. Default 20 (about 5 s). */
+  maxAttempts?: number;
 }
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 export function createDbClient(opts: DbClientOptions): Db {
   const retryMs = opts.retryMs ?? 250;
+  const maxAttempts = opts.maxAttempts ?? 20;
   let readyP: Promise<void> | null = null;
 
   const becomeReady = (): Promise<void> => {
     if (!readyP) {
-      readyP = (async () => {
-        for (;;) {
+      const p = (async () => {
+        let last: unknown;
+        for (let i = 0; i < maxAttempts; i++) {
           try {
             await opts.ready();
             return;
-          } catch {
-            await sleep(retryMs);
+          } catch (e) {
+            last = e;
+            if (i < maxAttempts - 1) await sleep(retryMs);
           }
         }
+        throw new Error(`Database host did not become ready after ${maxAttempts} attempts: ${(last as Error)?.message ?? last}`);
       })();
+      readyP = p;
+      // A failed attempt must not stick: the next request starts a fresh round.
+      p.catch(() => {
+        if (readyP === p) readyP = null;
+      });
     }
     return readyP;
   };

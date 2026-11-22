@@ -12,11 +12,12 @@
  */
 import { createTracker, type IdleState, type TabInfo } from '../core/tracker/tracker';
 import { startReminder, type ActiveReminder, type ReminderAction } from '../core/reminders/reminders';
-import { closeSession, completeReminder, insertReminder, insertSession, openSessions } from '../core/db/queries';
+import { closeSession, completeReminder, insertReminder, insertSession, listReminders, openSessions } from '../core/db/queries';
 import { isDbMessage } from '../core/db/messages';
 import type { Db } from '../core/db/db-worker';
 import { createDbAccess, type DbAccess } from './db-access';
 import { isBgRequest, type BgRequest, type BgResponse } from './api';
+import { createStartGuard } from './start-guard';
 
 const HEARTBEAT_ALARM = 'lisbon-heartbeat';
 const REMINDER_ALARM = 'lisbon-reminder';
@@ -44,6 +45,10 @@ let tracker!: ReturnType<typeof createTracker>;
 let reminder: ActiveReminder | null = null;
 let reminderId = 0;
 let reminderTabId: number | null = null;
+const startGuard = createStartGuard();
+let startError: string | null = null;
+// Tab ids seen in THIS browser session; ids persisted from an earlier session may be reused by other tabs.
+const observedTabIds = new Set<number>();
 
 // Mirror of browser state, used to decide whether the reminder target is focused.
 let current: TabInfo | null = null;
@@ -90,6 +95,7 @@ async function applyActions(actions: ReminderAction[]): Promise<boolean> {
       const id = reminderId;
       reminder = null;
       reminderTabId = null;
+      startGuard.release();
       try {
         await completeReminder(db, id, a.achieved, a.focusedMs, a.endedTs);
       } catch (e) {
@@ -154,7 +160,20 @@ async function start(): Promise<void> {
     const s = (await chrome.storage.local.get(STORE_REMINDER))[STORE_REMINDER] as StoredReminder | undefined;
     if (s) {
       reminderId = s.id;
-      reminderTabId = s.targetTabId;
+      reminderTabId = null;
+      if (s.targetTabId != null) {
+        // Trust the stored tab id only if that tab still exists with the target URL.
+        try {
+          const t = await chrome.tabs.get(s.targetTabId);
+          if (t.url && matchesTarget(t.url, s.targetUrl)) {
+            reminderTabId = s.targetTabId;
+            observedTabIds.add(s.targetTabId);
+          }
+        } catch {
+          /* tab gone: re-match by URL */
+        }
+      }
+      startGuard.claim(async () => {}).catch(() => {});
       reminder = startReminder({
         targetUrl: s.targetUrl, goalMs: s.goalMs, awayMs: s.awayMs, now: Date.now(),
         focused: !!current && windowFocused && !idle && !current.incognito && matchesTarget(current.url, s.targetUrl),
@@ -163,6 +182,18 @@ async function start(): Promise<void> {
     }
   } catch (e) {
     log('reminder restore failed', e);
+  }
+
+  // Reminder rows left open with no live reminder (crash between insert and persist, failed
+  // completion) are closed as not achieved.
+  try {
+    for (const r of await listReminders(db)) {
+      if (r.endedTs == null && r.id != null && !(reminder && r.id === reminderId)) {
+        await completeReminder(db, r.id, false, r.focusedMs, Date.now());
+      }
+    }
+  } catch (e) {
+    log('orphan reminder cleanup failed', e);
   }
 
   await ensureAlarms();
@@ -178,10 +209,10 @@ async function seedFromBrowser(): Promise<void> {
     const [tab] = await chrome.tabs.query({ active: true, windowId: win.id });
     if (tab) {
       current = toInfo(tab);
-      await tracker.onTabActivated(current);
-      if (!windowFocused) await tracker.onWindowBlur();
+      observedTabIds.add(current.tabId);
+      // State first, so a blurred/idle start never opens a fake few-ms session.
+      await tracker.seed(current, { focused: windowFocused, idle });
     }
-    if (idle) await tracker.onIdleChange('idle');
   } catch (e) {
     log('seed failed', e);
   }
@@ -209,17 +240,31 @@ async function reminderTick(): Promise<void> {
 
 // ---- event handlers (all gated on start()) -----------------------------------------------
 
-const started: Promise<void> = start().catch((e) => log('startup failed', e));
+const started: Promise<void> = start().catch((e) => {
+  startError = String(e instanceof Error ? e.message : e);
+  log('startup failed', e);
+});
 const guarded = <A extends unknown[]>(fn: (...a: A) => Promise<void>) => (...args: A) => {
-  void started.then(() => fn(...args)).catch((e) => log('event handler failed', e));
+  void started.then(() => (startError ? undefined : fn(...args))).catch((e) => log('event handler failed', e));
 };
 
 async function activate(tab: chrome.tabs.Tab): Promise<void> {
   current = toInfo(tab);
+  observedTabIds.add(current.tabId);
   windowFocused = true;
   await tracker.onTabActivated(current);
   await reminderFocusSync(Date.now());
 }
+
+chrome.runtime.onStartup.addListener(
+  guarded(async () => {
+    // New browser session: tab ids from before are meaningless. Re-match the target by URL.
+    reminderTabId = null;
+    observedTabIds.clear();
+    if (current) observedTabIds.add(current.tabId);
+    if (reminder) await persistReminder(Date.now());
+  }),
+);
 
 chrome.tabs.onActivated.addListener(
   guarded(async ({ tabId, windowId }) => {
@@ -241,7 +286,8 @@ chrome.tabs.onUpdated.addListener(
 chrome.tabs.onRemoved.addListener(
   guarded(async (tabId) => {
     const now = Date.now();
-    if (reminder && reminderTabId === tabId) await reminderTargetClosed(now);
+    if (reminder && reminderTabId === tabId && observedTabIds.has(tabId)) await reminderTargetClosed(now);
+    observedTabIds.delete(tabId);
     if (current && current.tabId === tabId) {
       current = null;
       // The next tab's onActivated (if any) restores attention; until then nothing is focused.
@@ -282,21 +328,26 @@ chrome.alarms.onAlarm.addListener(
 // ---- runtime messages --------------------------------------------------------------------
 
 async function handleBg(req: BgRequest): Promise<BgResponse> {
+  if (startError) return { ok: false, error: `Lisbon could not start: ${startError}` };
   const now = Date.now();
   switch (req.type) {
     case 'reminder:start': {
-      if (reminder) return { ok: false, error: 'A reminder is already active' };
-      const r = startReminder({
-        targetUrl: req.targetUrl, goalMs: req.goalMs, awayMs: req.awayMs, now,
-        focused: !!current && windowFocused && !idle && !current.incognito && matchesTarget(current.url, req.targetUrl),
+      const claimed = await startGuard.claim(async () => {
+        const r = startReminder({
+          targetUrl: req.targetUrl, goalMs: req.goalMs, awayMs: req.awayMs, now,
+          focused: !!current && windowFocused && !idle && !current.incognito && matchesTarget(current.url, req.targetUrl),
+        });
+        const id = await insertReminder(db, {
+          targetUrl: req.targetUrl, goalMs: req.goalMs, awayMs: req.awayMs, createdTs: now,
+          endedTs: null, focusedMs: 0, achieved: null,
+        });
+        reminderId = id;
+        reminder = r;
+        reminderTabId = req.tabId ?? (current && matchesTarget(current.url, req.targetUrl) ? current.tabId : null);
+        if (reminderTabId != null) observedTabIds.add(reminderTabId);
+        await persistReminder(now);
       });
-      reminderId = await insertReminder(db, {
-        targetUrl: req.targetUrl, goalMs: req.goalMs, awayMs: req.awayMs, createdTs: now,
-        endedTs: null, focusedMs: 0, achieved: null,
-      });
-      reminder = r;
-      reminderTabId = req.tabId ?? (current && matchesTarget(current.url, req.targetUrl) ? current.tabId : null);
-      await persistReminder(now);
+      if (!claimed.ok) return { ok: false, error: 'A reminder is already active' };
       return { ok: true };
     }
     case 'reminder:cancel':

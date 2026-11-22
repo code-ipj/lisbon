@@ -116,6 +116,13 @@ export function createTracker(deps: TrackerDeps) {
         tab = t;
         focused = true;
       }),
+    /** Startup state: records the current tab and focus/idle WITHOUT opening a session first. */
+    seed: (t: TabInfo, state: { focused: boolean; idle: boolean }) =>
+      step(deps.now(), () => {
+        tab = t;
+        focused = state.focused;
+        idle = state.idle;
+      }),
     onUrlChanged: (t: TabInfo) =>
       step(deps.now(), () => {
         if (tab && t.tabId === tab.tabId) tab = t; // ignore navigations of background tabs

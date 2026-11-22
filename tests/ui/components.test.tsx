@@ -62,13 +62,13 @@ describe('dashboard component', () => {
     expect(range.to - range.from).toBe(7 * 86_400_000);
   });
 
-  it('shows achieved and missed reminders with text, not colour alone', async () => {
+  it('shows achieved and not-achieved reminders with text, not colour alone', async () => {
     await act(async () => { render(<Dashboard load={async () => data} now={() => NOW} charts={false} />, host); });
     await flush();
     const items = [...host.querySelectorAll('.reminders li')];
     expect(items.map((l) => l.getAttribute('data-status'))).toEqual(['achieved', 'missed']);
     expect(items[0].textContent).toContain('Achieved');
-    expect(items[1].textContent).toContain('Missed');
+    expect(items[1].textContent).toContain('Not achieved');
   });
 
   it('empty state does not throw', async () => {

@@ -2,7 +2,7 @@
  * Chrome DB host. SINGLE-OWNER INVARIANT: this offscreen document is the only context in
  * the Chrome build that opens the Turso database (OPFS locks the file to one worker).
  * The service worker, popup and dashboard reach it through the message API in
- * core/db/client.ts. Only messages tagged target:'db' are answered here.
+ * core/db/client.ts. Only messages tagged target:'lisbon-db' are answered here.
  */
 import { openDb } from '../core/db/db-worker';
 import { migrate } from '../core/db/schema';

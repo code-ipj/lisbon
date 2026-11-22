@@ -112,3 +112,26 @@ describe('db handler (owner side) + client end to end', () => {
     expect(await handler({ type: 'ping' })).toEqual({ ok: true, rows: [] });
   });
 });
+
+describe('db client readiness cap', () => {
+  it('rejects queued requests with a clear error when the owner never becomes ready, then recovers', async () => {
+    let attempts = 0;
+    let up = false;
+    const client = createDbClient({
+      retryMs: 1,
+      maxAttempts: 5,
+      ready: async () => {
+        attempts++;
+        if (!up) throw new Error('nope');
+      },
+      transport: async () => ({ ok: true, rows: [] }),
+    });
+    const p1 = client.exec('X');
+    const p2 = client.all('Y');
+    await expect(p1).rejects.toThrow(/did not become ready after 5 attempts: nope/);
+    await expect(p2).rejects.toThrow(/did not become ready/);
+    expect(attempts).toBe(5);
+    up = true;
+    await expect(client.exec('Z')).resolves.toBeUndefined(); // a later request retries afresh
+  });
+});

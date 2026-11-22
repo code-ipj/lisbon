@@ -8,7 +8,7 @@ Status: Chrome (Chromium, Manifest V3) works. Firefox is blocked, see below.
 
 - Time per tab and domain, counted only while the tab is focused and you are not idle.
 - Dashboard with day, week and month ranges, a per-domain table (filter and sort), top-domain and timeline charts, and light/dark/system themes.
-- Attention reminders: pick the current tab or a link, set a focus goal and an away limit; get a desktop notification when you drift off; history of achieved and missed reminders.
+- Attention reminders: pick the current tab or a link, set a focus goal and an away limit; get a desktop notification when you drift off; history of achieved and not-achieved reminders.
 - Toolbar popup to start and cancel a reminder.
 - Crash and restart recovery: sessions left open are closed at the last saved heartbeat; an active reminder is restored.
 
@@ -35,7 +35,7 @@ Smoke-test notes and results are in `docs/SMOKE.md`; design and plan are in `doc
 
 ## Architecture
 
-- `src/background`: the service worker. Listens to tabs, windows, idle, alarms and notifications, and feeds the tracker and reminder state machines (`src/core`). A 30 s heartbeat alarm persists progress; a 1 min alarm ticks reminders.
+- `src/background`: the service worker. Listens to tabs, windows, idle and alarms, feeds the tracker and reminder state machines (`src/core`), and raises desktop notifications. A 30 s heartbeat alarm persists progress; a 1 min alarm ticks reminders.
 - `src/offscreen`: an offscreen document that is the single owner of the database. The database is Turso (`@tursodatabase/database-wasm` 0.8.4) on OPFS.
 - `src/ui`: the popup and dashboard (Preact, uPlot). They never open the database; they send messages.
 - `src/core/db`: a queueing client plus an owner-side handler. Requests are messages (`target: 'lisbon-db'`); the client queues until the owner is ready and retries.
@@ -56,7 +56,7 @@ What would unblock it: a Turso WASM build that does not need shared memory (upst
 
 ## Known limitations
 
-- A cancelled reminder is shown as "Missed" in history (no separate cancelled state yet).
+- A cancelled reminder is shown as "Not achieved" in history (no separate cancelled state yet).
 - The dashboard has no previous-period navigation; ranges are always relative to now.
 - If the service worker is killed, up to about 30 s of tracked time can be lost (sessions are closed at the last heartbeat).
 - Not verified: real desktop notifications, idle/lock transitions, private windows, branded Google Chrome, and keyboard/contrast accessibility audits.

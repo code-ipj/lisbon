@@ -85,6 +85,6 @@ export function reminderView(r: Reminder): ReminderView {
 
 export const STATUS_TEXT: Record<ReminderStatusKind, { icon: string; label: string }> = {
   achieved: { icon: '✓', label: 'Achieved' },
-  missed: { icon: '✗', label: 'Missed' },
+  missed: { icon: '✗', label: 'Not achieved' },
   active: { icon: '●', label: 'In progress' },
 };
