@@ -91,10 +91,13 @@ describe('server store', () => {
     await store.insertSession(sess({ clientId: 'a', startTs: 9 }));
     expect((await stat(dbPath)).size).toBeGreaterThan(0);
     expect((await loadConfig(configDir)).dbPath).toBe(next);
+    // Switching away ends the rows left open in the file being left (I1a), so nothing stays open.
     await store.setDbPath(dbPath);
-    expect(await store.openSessions('a')).toHaveLength(1);
+    expect(await store.openSessions('a')).toEqual([]);
+    expect(await store.sessionsInRange(0, Number.MAX_SAFE_INTEGER)).toHaveLength(1);
     await store.setDbPath(next);
-    expect(await store.openSessions('a')).toHaveLength(1);
+    expect(await store.openSessions('a')).toEqual([]);
+    expect(await store.sessionsInRange(0, Number.MAX_SAFE_INTEGER)).toHaveLength(1);
   });
 
   it('queue stays usable after a rejected setDbPath', async () => {

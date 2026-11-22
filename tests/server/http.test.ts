@@ -282,7 +282,7 @@ describe('rpc', () => {
 
   it('internal store errors are 500 with a generic message', async () => {
     const spy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
-    const s2 = createHttpServer({ ...store, listReminders: () => Promise.reject(new Error('secret internals /home/x')) } as ServerStore, { token: TOKEN, port: 0 });
+    const s2 = createHttpServer({ ...store, call: () => Promise.reject(new Error('secret internals /home/x')) } as ServerStore, { token: TOKEN, port: 0 });
     await new Promise<void>((r) => s2.listen(0, '127.0.0.1', r));
     const p = (s2.address() as AddressInfo).port;
     const r = await fetch(`http://127.0.0.1:${p}/rpc`, { method: 'POST', headers: auth({ 'content-type': 'application/json' }), body: JSON.stringify({ method: 'listReminders', args: [] }) });
@@ -374,9 +374,9 @@ describe('importRows', () => {
   it('importing the same rows twice yields no duplicates', async () => {
     const rows = { sessions: [isess(), isess({ startTs: 30, endTs: 40 })], reminders: [irem()] };
     const a = await (await imp(rows)).json();
-    expect(a).toEqual({ ok: true, result: { inserted: 3, skipped: 0 } });
+    expect(a).toEqual({ ok: true, result: { inserted: 3, skipped: 0 }, db: store.getDbId() });
     const b = await (await imp(rows)).json();
-    expect(b).toEqual({ ok: true, result: { inserted: 0, skipped: 3 } });
+    expect(b).toEqual({ ok: true, result: { inserted: 0, skipped: 3 }, db: store.getDbId() });
     const s = await (await rpc('sessionsInRange', [0, 100])).json();
     expect(s.result).toHaveLength(2);
     expect(s.result[0]).toMatchObject({ url: 'https://a.com/x', startTs: 10, endTs: 20 });

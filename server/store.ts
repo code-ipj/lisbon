@@ -1,17 +1,36 @@
 import { access, constants, lstat, mkdir, open, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, normalize, resolve } from 'node:path';
 import * as q from '../src/core/db/queries';
-import { migrate } from '../src/core/db/schema';
+import { dbId as readDbId, migrate } from '../src/core/db/schema';
 import type { ImportResult, ImportRows, Store } from '../src/core/store/types';
 import { loadConfig, saveConfig, type Config, type ConfigEnv } from './config';
 import { openNodeDb, type NodeDb } from './db';
 
 export interface ServerStore extends Store {
   getDbPath(): string;
+  /** Identity of the current database file (stored in the file, stable across restarts). */
+  getDbId(): string;
+  /**
+   * Runs one whitelisted method atomically with respect to file switches and returns the id of the
+   * file it ran on. With `expectDb`, throws DbChangedError instead when another file is current.
+   */
+  call(method: RpcMethod, args: unknown[], expectDb?: string): Promise<{ result: unknown; db: string }>;
   setDbPath(path: string): Promise<void>;
   /** One-time import of a browser's legacy data (transactional, idempotent per natural key). */
   importRows(rows: ImportRows, clientId: string): Promise<ImportResult>;
   close(): Promise<void>;
+}
+
+export type RpcMethod =
+  | 'insertSession' | 'closeSession' | 'sessionsInRange' | 'insertReminder' | 'completeReminder'
+  | 'listReminders' | 'openSessions' | 'openReminders' | 'importRows';
+
+/** The client's view of the database is stale: the server switched files since. */
+export class DbChangedError extends Error {
+  constructor(readonly current: string) {
+    super('database changed');
+    this.name = 'DbChangedError';
+  }
 }
 
 const SQLITE_MAGIC = 'SQLite format 3\0';
@@ -64,13 +83,17 @@ export async function createStore(opts: {
   env?: ConfigEnv;
   /** Injected in tests; defaults to the atomic saveConfig. */
   writeConfig?: (dir: string, cfg: Config) => Promise<void>;
+  /** Clock for closing live rows on a file switch; injectable for tests. */
+  now?: () => number;
 }): Promise<ServerStore> {
+  const now = opts.now ?? Date.now;
   const cfg = await loadConfig(opts.configDir, opts.env);
   let dbPath = cfg.dbPath;
   const writeConfig = opts.writeConfig ?? saveConfig;
   await mkdir(dirname(dbPath), { recursive: true });
   let db: NodeDb = await openNodeDb(dbPath);
   await migrate(db);
+  let dbId = await readDbId(db);
 
   // Single promise queue: every operation, including path switches, runs one at a time.
   let tail: Promise<unknown> = Promise.resolve();
@@ -80,13 +103,26 @@ export async function createStore(opts: {
     return p;
   };
 
+  const methods: Record<RpcMethod, (...a: never[]) => Promise<unknown>> = {
+    insertSession: q.insertSession, closeSession: q.closeSession, sessionsInRange: q.sessionsInRange,
+    insertReminder: q.insertReminder, completeReminder: q.completeReminder, listReminders: q.listReminders,
+    openSessions: q.openSessions, openReminders: q.openReminders, importRows: q.importRows,
+  };
+
   return {
+    getDbId: () => dbId,
+    call: (method, args, expectDb) =>
+      run(async () => {
+        if (expectDb !== undefined && expectDb !== dbId) throw new DbChangedError(dbId);
+        const fn = methods[method] as (...a: unknown[]) => Promise<unknown>;
+        return { result: await fn(db, ...args), db: dbId };
+      }),
     insertSession: (s) => run(() => q.insertSession(db, s)),
-    closeSession: (id, endTs) => run(() => q.closeSession(db, id, endTs)),
+    closeSession: (id, endTs, clientId) => run(() => q.closeSession(db, id, endTs, clientId)),
     sessionsInRange: (from, to) => run(() => q.sessionsInRange(db, from, to)),
     insertReminder: (r) => run(() => q.insertReminder(db, r)),
-    completeReminder: (id, achieved, focusedMs, endedTs) =>
-      run(() => q.completeReminder(db, id, achieved, focusedMs, endedTs)),
+    completeReminder: (id, achieved, focusedMs, endedTs, clientId) =>
+      run(() => q.completeReminder(db, id, achieved, focusedMs, endedTs, clientId)),
     listReminders: () => run(() => q.listReminders(db)),
     openSessions: (clientId) => run(() => q.openSessions(db, clientId)),
     openReminders: (clientId) => run(() => q.openReminders(db, clientId)),
@@ -99,16 +135,26 @@ export async function createStore(opts: {
         if (target === dbPath) return;
         const current = await loadConfig(opts.configDir, opts.env); // throws ConfigError on a corrupt file: never rewrite it
         const next = await openNodeDb(target);
+        let nextId: string;
         try {
           await migrate(next);
+          nextId = await readDbId(next);
           await writeConfig(opts.configDir, { ...current, dbPath: target });
         } catch (e) {
           await next.close().catch(() => undefined);
           throw e;
         }
+        // Rows still open here would be closed later by ids that now point into the new file:
+        // end them at the switch (the browsers re-open their current session in the new file).
+        try {
+          await q.closeAllOpen(db, now());
+        } catch (e) {
+          console.error('Lisbon server: could not close open rows in the old database:', e instanceof Error ? e.message : e);
+        }
         const old = db;
         db = next;
         dbPath = target;
+        dbId = nextId;
         await old.close().catch(() => undefined);
       }),
   };

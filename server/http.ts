@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { MAX_IMPORT_ROWS } from '../src/core/store/types';
-import type { ServerStore } from './store';
+import { DbChangedError, type RpcMethod, type ServerStore } from './store';
 
 const MAX_BODY = 1024 * 1024;
 const MAX_STR = 4096;
@@ -61,6 +61,7 @@ const clientId = (v: unknown): string => {
   if (typeof v !== 'string' || v.length === 0 || v.length > MAX_CLIENT_ID) throw INVALID();
   return v;
 };
+const optClientId = (v: unknown): string | undefined => (v === undefined || v === null ? undefined : clientId(v));
 const requestId = (v: unknown): string | undefined => {
   if (v === undefined || v === null) return undefined;
   if (typeof v !== 'string' || !/^[A-Za-z0-9-]{1,64}$/.test(v)) throw INVALID();
@@ -107,8 +108,8 @@ const validators: Record<string, Validator> = {
     return [{ url: str(o.url), domain: str(o.domain), title: str(o.title), startTs: num(o.startTs), endTs: numOrNull(o.endTs), clientId: clientId(o.clientId), ...reqId(o) }];
   },
   closeSession: (a) => {
-    arity(a, 2);
-    return [id(a[0]), num(a[1])];
+    arity(a, 2, 3);
+    return [id(a[0]), num(a[1]), optClientId(a[2])];
   },
   sessionsInRange: (a) => {
     arity(a, 2);
@@ -128,11 +129,10 @@ const validators: Record<string, Validator> = {
     }];
   },
   completeReminder: (a) => {
-    arity(a, 3, 4);
+    arity(a, 3, 5);
     if (typeof a[1] !== 'boolean') throw INVALID();
-    const out: unknown[] = [id(a[0]), a[1], num(a[2])];
-    if (a.length === 4 && a[3] !== undefined && a[3] !== null) out.push(num(a[3]));
-    return out;
+    // [id, achieved, focusedMs, endedTs?, clientId?]: an absent/null endedTs means "now".
+    return [id(a[0]), a[1], num(a[2]), a[3] === undefined || a[3] === null ? undefined : num(a[3]), optClientId(a[4])];
   },
   listReminders: (a) => {
     arity(a, 0);
@@ -264,7 +264,7 @@ export function createHttpServer(store: ServerStore, cfg: { token: string; port:
     switch (path) {
       case '/health':
         only('GET');
-        return send(res, 200, { ok: true, version: VERSION, dbPath: store.getDbPath() });
+        return send(res, 200, { ok: true, version: VERSION, dbPath: store.getDbPath(), dbId: store.getDbId() });
       case '/config': {
         if (method === 'GET') return send(res, 200, { dbPath: store.getDbPath() });
         only('POST');
@@ -287,10 +287,17 @@ export function createHttpServer(store: ServerStore, cfg: { token: string; port:
         if (!Object.hasOwn(validators, body.method)) {
           throw new HttpError(400, { ok: false, error: 'unknown method' });
         }
+        // Optional `db`: the database id the client's ids came from; a mismatch is refused (409).
+        if (body.db !== undefined && (typeof body.db !== 'string' || body.db.length === 0 || body.db.length > 64)) throw INVALID();
         const args = validators[body.method]!(body.args as unknown[]);
-        const fn = (store as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>)[body.method]!;
-        const result = await fn.apply(store, args);
-        return send(res, 200, { ok: true, result: result === undefined ? null : result });
+        let out: { result: unknown; db: string };
+        try {
+          out = await store.call(body.method as RpcMethod, args, body.db as string | undefined);
+        } catch (e) {
+          if (e instanceof DbChangedError) return send(res, 409, { ok: false, error: 'database changed', db: e.current });
+          throw e;
+        }
+        return send(res, 200, { ok: true, result: out.result === undefined ? null : out.result, db: out.db });
       }
       default:
         throw new HttpError(404, { ok: false, error: 'not found' });

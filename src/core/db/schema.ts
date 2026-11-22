@@ -26,6 +26,8 @@ const STATEMENTS = [
     request_id TEXT,
     imported INTEGER
   )`,
+  // Per-file identity (db_id): lets clients notice that the server switched to another file.
+  `CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
 ];
 
 async function ensureColumn(db: Db, table: 'sessions' | 'reminders', column: string, type: 'TEXT' | 'INTEGER' = 'TEXT'): Promise<void> {
@@ -56,4 +58,12 @@ export async function migrate(db: Db): Promise<void> {
     // Idempotent legacy import: one imported row per natural key and client.
     await db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_${t}_import ON ${t} ${IMPORT_KEYS[t]} WHERE imported = 1`);
   }
+  await db.exec("INSERT INTO meta (key, value) VALUES ('db_id', ?) ON CONFLICT DO NOTHING", [crypto.randomUUID()]);
+}
+
+/** The file's identity, created by migrate() and stable for the life of the file. */
+export async function dbId(db: Db): Promise<string> {
+  const rows = await db.all<{ value: string }>("SELECT value FROM meta WHERE key = 'db_id'");
+  if (!rows[0]) throw new Error('database has no id (not migrated)');
+  return rows[0].value;
 }

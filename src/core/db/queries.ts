@@ -42,9 +42,16 @@ export async function insertSession(db: Db, s: Omit<Session, 'id'>): Promise<num
   );
 }
 
-/** First close wins: an already-closed session is left untouched (no error). */
-export async function closeSession(db: Db, id: number, endTs: number): Promise<void> {
-  await db.exec('UPDATE sessions SET end_ts = ? WHERE id = ? AND end_ts IS NULL', [endTs, id]);
+/**
+ * First close wins: an already-closed session is left untouched (no error).
+ * With a clientId only that client's row is touched, so a stale id cannot close another client's row.
+ */
+export async function closeSession(db: Db, id: number, endTs: number, clientId?: string): Promise<void> {
+  if (clientId === undefined) {
+    await db.exec('UPDATE sessions SET end_ts = ? WHERE id = ? AND end_ts IS NULL', [endTs, id]);
+  } else {
+    await db.exec('UPDATE sessions SET end_ts = ? WHERE id = ? AND end_ts IS NULL AND client_id = ?', [endTs, id, clientId]);
+  }
 }
 
 /** Sessions overlapping the half-open range [from, to), including open sessions (null end_ts). */
@@ -71,13 +78,23 @@ export async function insertReminder(db: Db, r: Omit<Reminder, 'id'>): Promise<n
   );
 }
 
-/** First completion wins: an already-ended reminder is left untouched (no error). */
+/** First completion wins: an already-ended reminder is left untouched (no error). Scoped like closeSession. */
 export async function completeReminder(
-  db: Db, id: number, achieved: boolean, focusedMs: number, endedTs: number = Date.now(),
+  db: Db, id: number, achieved: boolean, focusedMs: number, endedTs: number = Date.now(), clientId?: string,
 ): Promise<void> {
-  await db.exec('UPDATE reminders SET achieved = ?, focused_ms = ?, ended_ts = ? WHERE id = ? AND ended_ts IS NULL', [
-    achieved ? 1 : 0, focusedMs, endedTs, id,
-  ]);
+  const sql = 'UPDATE reminders SET achieved = ?, focused_ms = ?, ended_ts = ? WHERE id = ? AND ended_ts IS NULL';
+  const params = [achieved ? 1 : 0, focusedMs, endedTs, id];
+  if (clientId === undefined) await db.exec(sql, params);
+  else await db.exec(`${sql} AND client_id = ?`, [...params, clientId]);
+}
+
+/**
+ * Ends every row still open, of every client, at `ts` (never before the row's start); reminders
+ * as not achieved with their stored focus time. Run on the old file when the server switches files.
+ */
+export async function closeAllOpen(db: Db, ts: number): Promise<void> {
+  await db.exec('UPDATE sessions SET end_ts = MAX(start_ts, ?) WHERE end_ts IS NULL', [ts]);
+  await db.exec('UPDATE reminders SET ended_ts = MAX(created_ts, ?), achieved = 0 WHERE ended_ts IS NULL', [ts]);
 }
 
 /** Newest first. */
