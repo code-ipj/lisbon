@@ -19,6 +19,7 @@ import { createDbAccess, type DbAccess } from './db-access';
 import { isBgRequest, type BgRequest, type BgResponse } from './api';
 import { createStartGuard } from './start-guard';
 import { restoreTabId, type TabLookup } from './restore';
+import { activationDecision, focusChangeDecision, reconcileDecision, type WinState } from './focus';
 
 const HEARTBEAT_ALARM = 'lisbon-heartbeat';
 const REMINDER_ALARM = 'lisbon-reminder';
@@ -209,6 +210,7 @@ async function start(): Promise<void> {
   await ensureAlarms();
   await heartbeat();
   setInterval(() => void heartbeat().catch((e) => log('heartbeat failed', e)), KEEPALIVE_MS);
+  setInterval(() => void reconcile().catch((e) => log('reconcile failed', e)), KEEPALIVE_MS);
 }
 
 async function seedFromBrowser(): Promise<void> {
@@ -241,6 +243,53 @@ async function heartbeat(): Promise<void> {
   if (reminder) await persistReminder(now);
 }
 
+const NONE = (): number => chrome.windows?.WINDOW_ID_NONE ?? -1;
+
+async function lastFocusedWindow(): Promise<WinState | null> {
+  try {
+    const w = await chrome.windows.getLastFocused();
+    return { id: w.id, focused: !!w.focused };
+  } catch {
+    return null;
+  }
+}
+
+/** Idle state is event-driven; re-ask the browser so a missed 'active' event cannot stick forever. */
+async function healIdle(): Promise<void> {
+  try {
+    const state = await chrome.idle.queryState(IDLE_DETECTION_S);
+    if ((state !== 'active') !== idle) {
+      idle = state !== 'active';
+      await tracker.onIdleChange(state);
+    }
+  } catch {
+    /* keep the cached value */
+  }
+}
+
+/** Self-heal: compare cached focus/idle state with the browser's and fix any drift (missed events). */
+async function reconcile(): Promise<void> {
+  await started;
+  if (startError) return;
+  const d = reconcileDecision({ windowFocused, focusedWindowId }, await lastFocusedWindow(), NONE());
+  if (d.action === 'refocus') {
+    focusedWindowId = d.windowId;
+    const [tab] = await chrome.tabs.query({ active: true, windowId: d.windowId });
+    if (tab) {
+      await healIdle();
+      await activate(tab);
+    }
+  } else if (d.action === 'blur') {
+    windowFocused = false;
+    focusedWindowId = NONE();
+    await tracker.onWindowBlur();
+    await reminderFocusSync(Date.now());
+  } else {
+    await healIdle();
+    await reminderFocusSync(Date.now());
+  }
+}
+
 async function reminderTick(): Promise<void> {
   if (!reminder) return;
   const now = Date.now();
@@ -268,7 +317,19 @@ async function activate(tab: chrome.tabs.Tab): Promise<void> {
 
 chrome.tabs.onActivated.addListener(
   guarded(async ({ tabId, windowId }) => {
-    if (windowId !== focusedWindowId) return; // activation in a background window is not attention
+    // Ask the browser, not the cache: onFocusChanged can be spurious or missing, and a stale
+    // cached window id used to drop every tab switch silently.
+    let win: WinState | null = null;
+    try {
+      const w = await chrome.windows.get(windowId);
+      win = { id: w.id, focused: !!w.focused };
+    } catch {
+      /* window vanished */
+    }
+    const d = activationDecision(windowId, win, NONE());
+    if (!d.track) return; // activation in a background window is not attention
+    focusedWindowId = d.focusedWindowId;
+    await healIdle();
     await activate(await chrome.tabs.get(tabId));
   }),
 );
@@ -298,14 +359,15 @@ chrome.tabs.onRemoved.addListener(
 
 chrome.windows.onFocusChanged.addListener(
   guarded(async (windowId) => {
-    focusedWindowId = windowId;
-    if (windowId === chrome.windows.WINDOW_ID_NONE) {
+    const d = focusChangeDecision(windowId, windowId === NONE() ? await lastFocusedWindow() : null, NONE());
+    focusedWindowId = d.focusedWindowId;
+    if (!d.windowFocused) {
       windowFocused = false;
       await tracker.onWindowBlur();
       await reminderFocusSync(Date.now());
       return;
     }
-    const [tab] = await chrome.tabs.query({ active: true, windowId });
+    const [tab] = await chrome.tabs.query({ active: true, windowId: d.focusedWindowId });
     if (tab) await activate(tab); // refocus: attribute time to that window's active tab
   }),
 );
@@ -320,7 +382,10 @@ chrome.idle.onStateChanged.addListener(
 
 chrome.alarms.onAlarm.addListener(
   guarded(async (alarm) => {
-    if (alarm.name === HEARTBEAT_ALARM) await heartbeat();
+    if (alarm.name === HEARTBEAT_ALARM) {
+      await heartbeat();
+      await reconcile();
+    }
     else if (alarm.name === REMINDER_ALARM) await reminderTick();
   }),
 );
