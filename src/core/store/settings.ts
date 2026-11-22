@@ -3,7 +3,6 @@ import type { KvStorage } from './types';
 export interface Settings {
   url: string;
   token: string;
-  clientId: string;
 }
 
 export const SETTINGS_KEY = 'lisbon.settings';
@@ -33,6 +32,16 @@ function isObj(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
+export const CLIENT_ID_KEY = 'lisbon.clientId';
+
+type Listener = () => void;
+const listeners = new Set<Listener>();
+/** In-process notification after setSettings (the RPC store flushes and drops cached status). */
+export function onSettingsChanged(cb: Listener): () => void {
+  listeners.add(cb);
+  return () => listeners.delete(cb);
+}
+
 export function createSettings(storage: KvStorage) {
   let lock: Promise<unknown> = Promise.resolve();
   const serial = <T>(fn: () => Promise<T>): Promise<T> => {
@@ -41,7 +50,8 @@ export function createSettings(storage: KvStorage) {
     return p;
   };
 
-  async function load(): Promise<Settings> {
+  /** Side-effect free: never writes. */
+  async function load(): Promise<{ url: string; token: string }> {
     const raw = await storage.get(SETTINGS_KEY);
     const o = isObj(raw) ? raw : {};
     let url = DEFAULT_URL;
@@ -52,27 +62,40 @@ export function createSettings(storage: KvStorage) {
         url = DEFAULT_URL;
       }
     }
-    const token = typeof o.token === 'string' ? o.token : '';
-    let clientId = typeof o.clientId === 'string' && o.clientId ? o.clientId : '';
-    if (!clientId) {
-      clientId = crypto.randomUUID();
-      await storage.set(SETTINGS_KEY, { url, token, clientId });
-      // Another extension context may have raced us; converge on what is stored.
-      const again = await storage.get(SETTINGS_KEY);
-      if (isObj(again) && typeof again.clientId === 'string' && again.clientId) clientId = again.clientId;
-    }
-    return { url, token, clientId };
+    return { url, token: typeof o.token === 'string' ? o.token : '' };
   }
 
+  /** Generated once under its own key; get-set-get so racing contexts converge on the stored value. */
+  async function loadClientId(): Promise<string> {
+    const cur = await storage.get(CLIENT_ID_KEY);
+    if (typeof cur === 'string' && cur) return cur;
+    await storage.set(CLIENT_ID_KEY, crypto.randomUUID());
+    const again = await storage.get(CLIENT_ID_KEY);
+    if (typeof again === 'string' && again) return again;
+    throw new Error('could not persist clientId');
+  }
+
+  const getClientId = () => serial(loadClientId);
   return {
     getSettings: () => serial(load),
-    setSettings: (patch: Partial<Pick<Settings, 'url' | 'token'>>) =>
+    getClientId,
+    /** url + token + clientId, as the RPC store wants them. */
+    getConnection: () =>
+      serial(async () => ({ ...(await load()), clientId: await loadClientId() })),
+    setSettings: (patch: Partial<Settings>) =>
       serial(async () => {
         const cur = await load();
-        const next: Settings = { ...cur };
+        const next = { ...cur };
         if (patch.url !== undefined) next.url = validateServerUrl(patch.url);
         if (patch.token !== undefined) next.token = String(patch.token).trim();
-        await storage.set(SETTINGS_KEY, next);
+        await storage.set(SETTINGS_KEY, next); // never writes clientId
+        for (const l of [...listeners]) {
+          try {
+            l();
+          } catch {
+            /* listener failure must not fail the save */
+          }
+        }
         return next;
       }),
   };
@@ -97,4 +120,12 @@ function def() {
   return (shared ??= createSettings(chromeKv()));
 }
 export const getSettings = (): Promise<Settings> => def().getSettings();
-export const setSettings = (patch: Partial<Pick<Settings, 'url' | 'token'>>): Promise<Settings> => def().setSettings(patch);
+export const getClientId = (): Promise<string> => def().getClientId();
+export const getConnection = () => def().getConnection();
+export const setSettings = (patch: Partial<Settings>): Promise<Settings> => def().setSettings(patch);
+/** For other contexts: call cb when the settings key changes in storage (wire to store.settingsChanged). */
+export function watchSettingsChanges(cb: () => void): void {
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === 'local' && SETTINGS_KEY in changes) cb();
+  });
+}

@@ -344,3 +344,22 @@ describe('token secrecy', () => {
     spies.forEach((s) => s.mockRestore());
   });
 });
+
+describe('requestId', () => {
+  it('same requestId twice returns the same id, one row', async () => {
+    const a = await (await rpc('insertSession', [sess({ requestId: 'req-1' })])).json();
+    const b = await (await rpc('insertSession', [sess({ requestId: 'req-1' })])).json();
+    expect(b.result).toBe(a.result);
+    const r1 = await (await rpc('insertReminder', [rem({ requestId: 'req-1' })])).json();
+    const r2 = await (await rpc('insertReminder', [rem({ requestId: 'req-1' })])).json();
+    expect(r2.result).toBe(r1.result);
+    const open = await (await rpc('openSessions', ['c1'])).json();
+    expect(open.result).toHaveLength(1);
+  });
+
+  it('rejects malformed requestId with 400', async () => {
+    for (const requestId of ['', 'a b', 'x'.repeat(65), 5, "a';--"]) {
+      expect((await rpc('insertSession', [sess({ requestId })])).status).toBe(400);
+    }
+  });
+});

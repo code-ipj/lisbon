@@ -1,8 +1,17 @@
+/**
+ * Persistent offline write buffer.
+ *
+ * OWNERSHIP: only the background context (service worker / event page) may write this buffer.
+ * UI pages (popup, dashboard, settings) use direct reads through the RPC store and must never
+ * append: two contexts appending would race on the read-modify-write of the single storage key.
+ */
 import type { KvStorage } from './types';
 
 export type BufferOp = 'insertSession' | 'closeSession' | 'insertReminder' | 'completeReminder';
 
 export interface BufferEntry {
+  /** Unique, monotonically increasing per buffer; entries are removed by this, never by position. */
+  seq: number;
   op: BufferOp;
   args: unknown[];
   /** Negative temporary id handed to the caller (insert ops only). */
@@ -13,6 +22,8 @@ export type DropHandler = (entry: BufferEntry, reason: string) => void;
 
 interface State {
   entries: BufferEntry[];
+  /** Last entry sequence number handed out. */
+  seq: number;
   /** Last temp id handed out (0 = none yet); decremented per insert. */
   temp: number;
   /** Temp id -> real id for inserts already replayed (kept so late callers still resolve). */
@@ -24,7 +35,7 @@ export const BUFFER_KEY = 'lisbon.buffer';
 const OPS = new Set<string>(['insertSession', 'closeSession', 'insertReminder', 'completeReminder']);
 
 function sanitize(raw: unknown): State {
-  const s: State = { entries: [], temp: 0, idMap: {} };
+  const s: State = { entries: [], seq: 0, temp: 0, idMap: {} };
   if (typeof raw !== 'object' || raw === null) return s;
   const r = raw as Record<string, unknown>;
   if (Array.isArray(r.entries)) {
@@ -33,6 +44,11 @@ function sanitize(raw: unknown): State {
         s.entries.push(e as BufferEntry);
       }
     }
+  }
+  if (typeof r.seq === 'number' && Number.isInteger(r.seq)) s.seq = r.seq;
+  for (const e of s.entries) {
+    if (typeof e.seq !== 'number') e.seq = ++s.seq;
+    s.seq = Math.max(s.seq, e.seq);
   }
   if (typeof r.temp === 'number' && r.temp <= 0 && Number.isInteger(r.temp)) s.temp = r.temp;
   if (typeof r.idMap === 'object' && r.idMap !== null) {
@@ -62,42 +78,81 @@ export function createBuffer(storage: KvStorage, cap = 5000, onDrop?: DropHandle
     }
   };
 
+  function append(s: State, op: BufferOp, args: unknown[]): { tempId?: number; dropped: BufferEntry[] } {
+    const entry: BufferEntry = { seq: ++s.seq, op, args };
+    if (op === 'insertSession' || op === 'insertReminder') {
+      s.temp -= 1;
+      entry.tempId = s.temp;
+    }
+    s.entries.push(entry);
+    const dropped: BufferEntry[] = [];
+    while (s.entries.length > cap) dropped.push(s.entries.shift()!);
+    return { tempId: entry.tempId, dropped };
+  }
+
   return {
     list: () => serial(async () => (await load()).entries),
     size: () => serial(async () => (await load()).entries.length),
     peek: () => serial(async () => (await load()).entries[0]),
-    /** Append a write; returns the negative temp id for insert ops. */
+    /** Append a write unconditionally; returns the negative temp id for insert ops. */
     push: (op: BufferOp, args: unknown[]) =>
       serial(async () => {
         const s = await load();
-        const entry: BufferEntry = { op, args };
-        if (op === 'insertSession' || op === 'insertReminder') {
-          s.temp -= 1;
-          entry.tempId = s.temp;
-        }
-        s.entries.push(entry);
-        const dropped: BufferEntry[] = [];
-        while (s.entries.length > cap) dropped.push(s.entries.shift()!);
+        const { tempId, dropped } = append(s, op, args);
         await save(s);
         for (const d of dropped) report(d, 'buffer cap exceeded');
-        return entry.tempId;
+        return tempId;
       }),
-    /** Remove the first entry (after the server answered), optionally recording temp -> real. */
-    shift: (mapping?: [number, number]) =>
+    /**
+     * ONE atomic routing decision for a live write (all inside the buffer lock):
+     * - close/complete with a temp id: resolved through the id map; if its insert is still
+     *   pending the write is queued; if the temp id is unknown the write is dropped (orphan).
+     * - anything behind a non-empty buffer is queued to preserve order.
+     * - otherwise the caller should send it live (`args` carry resolved real ids).
+     */
+    route: (op: BufferOp, args: unknown[]) =>
+      serial(async (): Promise<
+        { action: 'send'; args: unknown[] } | { action: 'queued'; tempId?: number } | { action: 'dropped' }
+      > => {
+        const s = await load();
+        const a = [...args];
+        const isInsert = op === 'insertSession' || op === 'insertReminder';
+        let mustQueue = s.entries.length > 0;
+        if (!isInsert && typeof a[0] === 'number' && a[0] < 0) {
+          const real = s.idMap[String(a[0])];
+          if (real !== undefined) {
+            a[0] = real;
+          } else if (s.entries.some((e) => e.tempId === a[0])) {
+            mustQueue = true;
+          } else {
+            report({ seq: 0, op, args: a }, 'references an unknown temporary id (its insert was dropped)');
+            return { action: 'dropped' };
+          }
+        }
+        if (!mustQueue) return { action: 'send', args: a };
+        const { tempId, dropped } = append(s, op, a);
+        await save(s);
+        for (const d of dropped) report(d, 'buffer cap exceeded');
+        return { action: 'queued', tempId };
+      }),
+    /**
+     * Remove the entry with this seq (after the server answered), recording temp -> real.
+     * Returns false if it was no longer present (dropped by the cap while in flight).
+     */
+    remove: (seq: number, mapping?: [number, number]) =>
       serial(async () => {
         const s = await load();
-        s.entries.shift();
+        const i = s.entries.findIndex((e) => e.seq === seq);
+        if (i >= 0) s.entries.splice(i, 1);
         if (mapping) {
           s.idMap[String(mapping[0])] = mapping[1];
           const keys = Object.keys(s.idMap);
-          for (let i = 0; i < keys.length - cap; i++) delete s.idMap[keys[i]!];
+          for (let k = 0; k < keys.length - cap; k++) delete s.idMap[keys[k]!];
         }
         await save(s);
+        return i >= 0;
       }),
     resolve: (tempId: number) => serial(async () => (await load()).idMap[String(tempId)]),
-    /** True if a not-yet-replayed insert owns this temp id. */
-    hasPendingInsert: (tempId: number) =>
-      serial(async () => (await load()).entries.some((e) => e.tempId === tempId)),
   };
 }
 

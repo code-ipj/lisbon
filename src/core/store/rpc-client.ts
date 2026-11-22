@@ -1,6 +1,18 @@
+/**
+ * Extension-side client for the local Lisbon server.
+ *
+ * MV3 service workers are killed at will, so the in-process backoff timer may never fire.
+ * The background context MUST therefore call `flush()` on worker start and on its heartbeat
+ * alarm (Task 5 wires this); `flush()` is idempotent, shares one in-flight run, and a no-op on an
+ * empty buffer. `hasPending()` tells the caller whether anything is waiting.
+ * Only the background context may write; UI pages use the read methods only.
+ *
+ * Inserts carry a client-generated `requestId` (reused on every retry) so the server can
+ * deduplicate a replay after a lost response.
+ */
 import type { Reminder, Session } from '../types';
 import type { Buffer, BufferEntry, BufferOp } from './buffer';
-import { validateServerUrl } from './settings';
+import { onSettingsChanged, validateServerUrl } from './settings';
 import { StoreUnavailableError, type ConnectionStatus, type Store } from './types';
 
 export interface RpcSettings {
@@ -20,17 +32,26 @@ export interface RpcStoreOptions {
   onDrop?: (entry: BufferEntry, reason: string) => void;
 }
 
-export type RpcStore = Store & { status(): Promise<ConnectionStatus>; flush(): Promise<void> };
+export type RpcStore = Store & {
+  status(): Promise<ConnectionStatus>;
+  flush(): Promise<void>;
+  hasPending(): Promise<boolean>;
+  /** Call after url/token changed (also triggered automatically by settings.setSettings in-process). */
+  settingsChanged(): Promise<void>;
+};
 
 const BACKOFF_START = 1000;
 const BACKOFF_MAX = 60_000;
 const REQUEST_TIMEOUT_MS = 10_000;
+const STATUS_TTL_MS = 30_000;
+const MAX_TITLE = 4096;
 
 type Outcome =
   | { kind: 'ok'; result: unknown }
   | { kind: 'invalid'; status: number }
   | { kind: 'unauthorized' }
   | { kind: 'transient' }
+  | { kind: 'blocked' }
   | { kind: 'unconfigured' };
 
 const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -40,7 +61,19 @@ export function createRpcStore(opts: RpcStoreOptions): RpcStore {
   const sleep = opts.sleep ?? defaultSleep;
   const doFetch = (...a: Parameters<typeof fetch>) => (opts.fetch ?? globalThis.fetch)(...a);
 
-  let lastStatus: ConnectionStatus | undefined;
+  const now = opts.now ?? Date.now;
+  let lastStatusRaw: ConnectionStatus | undefined;
+  let lastStatusAt = 0;
+  // Every assignment records when we learned it.
+  const st = {
+    get v() {
+      return lastStatusRaw;
+    },
+    set v(x: ConnectionStatus | undefined) {
+      lastStatusRaw = x;
+      lastStatusAt = now();
+    },
+  };
   let flushing: Promise<void> | undefined;
   let retryPending = false;
   let delay = BACKOFF_START;
@@ -66,9 +99,12 @@ export function createRpcStore(opts: RpcStoreOptions): RpcStore {
   }
 
   async function send(method: string, args: unknown[]): Promise<Outcome> {
+    if ((method === 'closeSession' || method === 'completeReminder') && !(Number.isSafeInteger(args[0]) && (args[0] as number) > 0)) {
+      return { kind: 'blocked' }; // a temp / non-positive id is never transmitted
+    }
     const c = await conn();
     if (!c) {
-      lastStatus = 'unconfigured';
+      st.v = 'unconfigured';
       return { kind: 'unconfigured' };
     }
     let res: Response;
@@ -80,33 +116,38 @@ export function createRpcStore(opts: RpcStoreOptions): RpcStore {
         signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(REQUEST_TIMEOUT_MS) : undefined,
       });
     } catch {
-      lastStatus = 'unreachable';
+      st.v = 'unreachable';
       return { kind: 'transient' };
     }
     if (res.status === 401 || res.status === 403) {
-      lastStatus = 'unauthorized';
+      st.v = 'unauthorized';
       return { kind: 'unauthorized' };
     }
-    if (res.status >= 500) {
-      lastStatus = 'unreachable';
+    if (res.status !== 400 && res.status >= 400) {
+      // 404/405/413/415...: wrong service or an old server, not a poison entry.
+      st.v = 'unreachable';
       return { kind: 'transient' };
     }
-    if (res.status >= 400) {
-      lastStatus = 'ok'; // the server answered and accepted our token
+    if (res.status >= 500) {
+      st.v = 'unreachable';
+      return { kind: 'transient' };
+    }
+    if (res.status === 400) {
+      st.v = 'ok'; // the server answered and accepted our token
       return { kind: 'invalid', status: res.status };
     }
     let body: unknown;
     try {
       body = await res.json();
     } catch {
-      lastStatus = 'unreachable';
+      st.v = 'unreachable';
       return { kind: 'transient' };
     }
     if (typeof body !== 'object' || body === null || (body as { ok?: unknown }).ok !== true) {
-      lastStatus = 'unreachable';
+      st.v = 'unreachable';
       return { kind: 'transient' };
     }
-    lastStatus = 'ok';
+    st.v = 'ok';
     return { kind: 'ok', result: (body as { result?: unknown }).result };
   }
 
@@ -137,7 +178,7 @@ export function createRpcStore(opts: RpcStoreOptions): RpcStore {
           const real = await buffer.resolve(id);
           if (real === undefined) {
             drop(entry, 'references an unknown temporary id (its insert was dropped)');
-            await buffer.shift();
+            await buffer.remove(entry.seq);
             continue;
           }
           args[0] = real;
@@ -147,13 +188,15 @@ export function createRpcStore(opts: RpcStoreOptions): RpcStore {
       if (out.kind === 'ok') {
         const mapping: [number, number] | undefined =
           entry.tempId !== undefined && typeof out.result === 'number' ? [entry.tempId, out.result] : undefined;
-        await buffer.shift(mapping);
+        if (!(await buffer.remove(entry.seq, mapping))) {
+          drop(entry, 'was dropped by the buffer cap while in flight (already applied by the server)');
+        }
         delay = BACKOFF_START;
         continue;
       }
       if (out.kind === 'invalid') {
         drop(entry, `rejected by server (${out.status})`);
-        await buffer.shift();
+        await buffer.remove(entry.seq);
         continue;
       }
       if (out.kind === 'unconfigured') return; // nothing to retry until settings change
@@ -166,7 +209,7 @@ export function createRpcStore(opts: RpcStoreOptions): RpcStore {
     if (flushing) return flushing;
     flushing = runFlush()
       .catch(() => {
-        lastStatus = lastStatus === 'unauthorized' ? lastStatus : 'unreachable';
+        st.v = st.v === 'unauthorized' ? st.v : 'unreachable';
         scheduleRetry();
       })
       .finally(() => {
@@ -183,35 +226,20 @@ export function createRpcStore(opts: RpcStoreOptions): RpcStore {
   // ---- writes ---------------------------------------------------------
 
   async function write(op: BufferOp, args: unknown[]): Promise<number | undefined> {
-    const isInsert = op === 'insertSession' || op === 'insertReminder';
-    args = [...args];
-    if (!isInsert) {
-      const id = args[0];
-      if (typeof id === 'number' && id < 0) {
-        const real = await buffer.resolve(id);
-        if (real !== undefined) {
-          args[0] = real;
-        } else if (!(await buffer.hasPendingInsert(id))) {
-          drop({ op, args }, 'references an unknown temporary id (its insert was dropped)');
-          return undefined;
-        }
-      }
-    }
-    const queue = () => buffer.push(op, args);
-
-    // Preserve order: anything pending goes first. (A still-negative id implies a pending insert.)
-    if ((await buffer.size()) > 0) {
-      const tmp = await queue();
+    const decision = await buffer.route(op, args);
+    if (decision.action === 'dropped') return undefined;
+    if (decision.action === 'queued') {
       kick();
-      return tmp;
+      return decision.tempId;
     }
-    const out = await send(op, args);
+    const out = await send(op, decision.args);
     if (out.kind === 'ok') {
       delay = BACKOFF_START;
       return typeof out.result === 'number' ? out.result : undefined;
     }
     if (out.kind === 'invalid') throw new Error(`Invalid request rejected by server (${out.status})`);
-    const tmp = await queue();
+    // Transient / unauthorized / unconfigured / blocked: keep the data, never throw.
+    const tmp = await buffer.push(op, decision.args);
     if (out.kind !== 'unconfigured') scheduleRetry();
     return tmp;
   }
@@ -227,21 +255,47 @@ export function createRpcStore(opts: RpcStoreOptions): RpcStore {
     throw new StoreUnavailableError('unreachable', 'Cannot reach the Lisbon server');
   }
 
-  async function withClient<T extends Omit<Session, 'id'> | Omit<Reminder, 'id'>>(row: T): Promise<T> {
-    if (row.clientId) return row;
-    const s = await opts.getSettings();
-    return s.clientId ? { ...row, clientId: s.clientId } : row;
+  async function prepare<T extends Omit<Session, 'id'> | Omit<Reminder, 'id'>>(row: T): Promise<T> {
+    const out = { ...row } as T;
+    if (!out.clientId) {
+      const s = await opts.getSettings();
+      if (s.clientId) out.clientId = s.clientId;
+    }
+    if (!out.requestId) out.requestId = crypto.randomUUID();
+    return out;
   }
+
+  async function probe(): Promise<ConnectionStatus> {
+    const c = await conn();
+    if (!c) return 'unconfigured';
+    try {
+      const res = await doFetch(`${c.base}/health`, { headers: { Authorization: `Bearer ${c.token}` } });
+      st.v = res.status === 401 || res.status === 403 ? 'unauthorized' : res.ok ? 'ok' : 'unreachable';
+    } catch {
+      st.v = 'unreachable';
+    }
+    return st.v!;
+  }
+
+  async function settingsChanged(): Promise<void> {
+    lastStatusRaw = undefined;
+    lastStatusAt = 0;
+    delay = BACKOFF_START;
+    await flush();
+  }
+  onSettingsChanged(() => void settingsChanged());
 
   return {
     async insertSession(s) {
-      return (await write('insertSession', [await withClient(s)])) as number;
+      const row = await prepare(s);
+      if (row.title.length > MAX_TITLE) row.title = row.title.slice(0, MAX_TITLE);
+      return (await write('insertSession', [row])) as number;
     },
     async closeSession(id, endTs) {
       await write('closeSession', [id, endTs]);
     },
     async insertReminder(r) {
-      return (await write('insertReminder', [await withClient(r)])) as number;
+      return (await write('insertReminder', [await prepare(r)])) as number;
     },
     async completeReminder(id, achieved, focusedMs, endedTs) {
       const args: unknown[] = [id, achieved, focusedMs];
@@ -255,15 +309,11 @@ export function createRpcStore(opts: RpcStoreOptions): RpcStore {
     async status() {
       const c = await conn();
       if (!c) return 'unconfigured';
-      if (lastStatus) return lastStatus;
-      try {
-        const res = await doFetch(`${c.base}/health`, { headers: { Authorization: `Bearer ${c.token}` } });
-        lastStatus = res.status === 401 || res.status === 403 ? 'unauthorized' : res.ok ? 'ok' : 'unreachable';
-      } catch {
-        lastStatus = 'unreachable';
-      }
-      return lastStatus;
+      if (lastStatusRaw === 'ok' && now() - lastStatusAt < STATUS_TTL_MS) return 'ok';
+      return probe();
     },
     flush,
+    hasPending: async () => (await buffer.size()) > 0,
+    settingsChanged,
   };
 }

@@ -41,10 +41,41 @@ describe('buffer', () => {
     const b = createBuffer(st);
     await b.push('insertSession', [{}]);
     await b.push('closeSession', [-1, 9]);
-    await b.shift([-1, 77]);
+    const first = (await b.peek())!;
+    expect(await b.remove(first.seq, [-1, 77])).toBe(true);
     expect(await b.resolve(-1)).toBe(77);
     expect((await b.peek())?.op).toBe('closeSession');
     expect(await createBuffer(st).resolve(-1)).toBe(77);
+  });
+
+  it('remove is by identity, not position; a cap-dropped entry reports false but still maps', async () => {
+    const b = createBuffer(mem(), 2);
+    await b.push('insertSession', [{}]); // seq1 tmp -1
+    const first = (await b.peek())!;
+    await b.push('closeSession', [1, 1]);
+    await b.push('closeSession', [2, 2]); // drops seq1
+    expect((await b.list()).map((e) => e.seq)).not.toContain(first.seq);
+    expect(await b.remove(first.seq, [-1, 55])).toBe(false);
+    expect((await b.list()).length).toBe(2); // nothing else removed
+    expect(await b.resolve(-1)).toBe(55);
+  });
+
+  it('route: send when empty, queue behind pending, resolve mapped ids, drop orphans', async () => {
+    const onDrop = vi.fn();
+    const b = createBuffer(mem(), 5000, onDrop);
+    expect(await b.route('closeSession', [4, 1])).toEqual({ action: 'send', args: [4, 1] });
+    expect(await b.route('closeSession', [-9, 1])).toEqual({ action: 'dropped' });
+    expect(onDrop).toHaveBeenCalledTimes(1);
+    const q = await b.route('insertSession', [{}]);
+    expect(q.action).toBe('send');
+    await b.push('insertSession', [{}]); // tmp -1 pending
+    expect((await b.route('closeSession', [-1, 1])).action).toBe('queued');
+    expect((await b.route('closeSession', [8, 1])).action).toBe('queued');
+    const first = (await b.peek())!;
+    await b.remove(first.seq, [-1, 42]);
+    const r = await b.route('closeSession', [-1, 1]);
+    expect(r).toMatchObject({ action: 'queued' }); // still behind the other pending close
+    expect((await b.list()).at(-1)!.args).toEqual([42, 1]);
   });
 
   it('caps at cap, dropping the oldest and reporting them', async () => {

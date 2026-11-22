@@ -60,6 +60,15 @@ const clientId = (v: unknown): string => {
   if (typeof v !== 'string' || v.length === 0 || v.length > MAX_CLIENT_ID) throw INVALID();
   return v;
 };
+const requestId = (v: unknown): string | undefined => {
+  if (v === undefined || v === null) return undefined;
+  if (typeof v !== 'string' || !/^[A-Za-z0-9-]{1,64}$/.test(v)) throw INVALID();
+  return v;
+};
+const reqId = (o: Record<string, unknown>): { requestId?: string } => {
+  const r = requestId(o.requestId);
+  return r === undefined ? {} : { requestId: r };
+};
 const arity = (args: unknown[], min: number, max = min): void => {
   if (args.length < min || args.length > max) throw INVALID();
 };
@@ -70,7 +79,7 @@ const validators: Record<string, Validator> = {
     arity(a, 1);
     const o = a[0];
     if (!isObj(o)) throw INVALID();
-    return [{ url: str(o.url), domain: str(o.domain), title: str(o.title), startTs: num(o.startTs), endTs: numOrNull(o.endTs), clientId: clientId(o.clientId) }];
+    return [{ url: str(o.url), domain: str(o.domain), title: str(o.title), startTs: num(o.startTs), endTs: numOrNull(o.endTs), clientId: clientId(o.clientId), ...reqId(o) }];
   },
   closeSession: (a) => {
     arity(a, 2);
@@ -90,7 +99,7 @@ const validators: Record<string, Validator> = {
     if (o.achieved !== null && typeof o.achieved !== 'boolean') throw INVALID();
     return [{
       targetUrl: str(o.targetUrl), goalMs: posNum(o.goalMs), awayMs: posNum(o.awayMs), createdTs: num(o.createdTs),
-      endedTs: numOrNull(o.endedTs), focusedMs: num(o.focusedMs), achieved: o.achieved, clientId: clientId(o.clientId),
+      endedTs: numOrNull(o.endedTs), focusedMs: num(o.focusedMs), achieved: o.achieved, clientId: clientId(o.clientId), ...reqId(o),
     }];
   },
   completeReminder: (a) => {

@@ -7,6 +7,8 @@ export interface Session {
   endTs: number | null;
   /** Which browser client wrote this row (shared storage). */
   clientId?: string;
+  /** Client-generated idempotency key for inserts (unique per clientId). */
+  requestId?: string;
 }
 
 export interface Reminder {
@@ -19,4 +21,6 @@ export interface Reminder {
   focusedMs: number;
   achieved: boolean | null;
   clientId?: string;
+  /** Client-generated idempotency key for inserts (unique per clientId). */
+  requestId?: string;
 }

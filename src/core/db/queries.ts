@@ -15,10 +15,30 @@ async function insertReturningId(db: Db, sql: string, params: unknown[]): Promis
   return num(rows[0].id);
 }
 
+/**
+ * Insert; when requestId is given the insert is idempotent per (client_id, request_id):
+ * a repeat returns the existing id. Callers must serialise (the server store's queue does).
+ */
+async function insertIdempotent(
+  db: Db, table: 'sessions' | 'reminders', sql: string, params: unknown[],
+  clientId: string | undefined, requestId: string | undefined,
+): Promise<number> {
+  if (!requestId || !clientId) return insertReturningId(db, sql, params);
+  const rows = await db.all<{ id: number | bigint }>(`${sql} ON CONFLICT DO NOTHING RETURNING id`, params);
+  if (rows.length > 0) return num(rows[0].id);
+  const ex = await db.all<{ id: number | bigint }>(
+    `SELECT id FROM ${table} WHERE client_id = ? AND request_id = ?`, [clientId, requestId],
+  );
+  return num(ex[0].id);
+}
+
 export async function insertSession(db: Db, s: Omit<Session, 'id'>): Promise<number> {
-  return insertReturningId(db, 'INSERT INTO sessions (url, domain, title, start_ts, end_ts, client_id) VALUES (?, ?, ?, ?, ?, ?)', [
-    s.url, s.domain, s.title, s.startTs, s.endTs, s.clientId ?? null,
-  ]);
+  return insertIdempotent(
+    db, 'sessions',
+    'INSERT INTO sessions (url, domain, title, start_ts, end_ts, client_id, request_id) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    [s.url, s.domain, s.title, s.startTs, s.endTs, s.clientId ?? null, s.requestId ?? null],
+    s.clientId, s.requestId,
+  );
 }
 
 export async function closeSession(db: Db, id: number, endTs: number): Promise<void> {
@@ -40,11 +60,12 @@ export async function sessionsInRange(db: Db, from: number, to: number): Promise
 }
 
 export async function insertReminder(db: Db, r: Omit<Reminder, 'id'>): Promise<number> {
-  return insertReturningId(
-    db,
-    `INSERT INTO reminders (target_url, goal_ms, away_ms, created_ts, ended_ts, focused_ms, achieved, client_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    [r.targetUrl, r.goalMs, r.awayMs, r.createdTs, r.endedTs, r.focusedMs, r.achieved == null ? null : r.achieved ? 1 : 0, r.clientId ?? null],
+  return insertIdempotent(
+    db, 'reminders',
+    `INSERT INTO reminders (target_url, goal_ms, away_ms, created_ts, ended_ts, focused_ms, achieved, client_id, request_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [r.targetUrl, r.goalMs, r.awayMs, r.createdTs, r.endedTs, r.focusedMs, r.achieved == null ? null : r.achieved ? 1 : 0, r.clientId ?? null, r.requestId ?? null],
+    r.clientId, r.requestId,
   );
 }
 

@@ -182,3 +182,41 @@ describe('server store', () => {
     expect(await titles(next)).toEqual(['after']);
   });
 });
+
+describe('idempotent inserts (requestId)', () => {
+  let db: Db;
+  beforeEach(async () => {
+    db = await openDb({ path: ':memory:', connect });
+    await migrate(db);
+  });
+
+  it('same (clientId, requestId) returns the same id and one row', async () => {
+    const a = await insertSession(db, sess({ clientId: 'a', requestId: 'r-1' }));
+    const b = await insertSession(db, sess({ clientId: 'a', requestId: 'r-1' }));
+    expect(b).toBe(a);
+    expect(await openSessionsAll(db)).toHaveLength(1);
+    const c = await insertSession(db, sess({ clientId: 'b', requestId: 'r-1' }));
+    expect(c).not.toBe(a);
+    const r1 = await insertReminder(db, rem({ clientId: 'a', requestId: 'r-1' }));
+    expect(await insertReminder(db, rem({ clientId: 'a', requestId: 'r-1' }))).toBe(r1);
+    expect(await openReminders(db, 'a')).toHaveLength(1);
+  });
+
+  it('inserts without requestId are never deduplicated', async () => {
+    const a = await insertSession(db, sess({ clientId: 'a' }));
+    const b = await insertSession(db, sess({ clientId: 'a' }));
+    expect(b).not.toBe(a);
+  });
+
+  it('migrate upgrades an old-shape file (no client_id/request_id) and dedups afterwards', async () => {
+    const old = await openDb({ path: ':memory:', connect });
+    await old.exec('CREATE TABLE sessions (id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT NOT NULL, domain TEXT NOT NULL, title TEXT NOT NULL, start_ts INTEGER NOT NULL, end_ts INTEGER)');
+    await old.exec('CREATE TABLE reminders (id INTEGER PRIMARY KEY AUTOINCREMENT, target_url TEXT NOT NULL, goal_ms INTEGER NOT NULL, away_ms INTEGER NOT NULL, created_ts INTEGER NOT NULL, ended_ts INTEGER, focused_ms INTEGER NOT NULL DEFAULT 0, achieved INTEGER)');
+    await migrate(old);
+    await migrate(old);
+    const a = await insertSession(old, sess({ clientId: 'a', requestId: 'x' }));
+    expect(await insertSession(old, sess({ clientId: 'a', requestId: 'x' }))).toBe(a);
+    const r = await insertReminder(old, rem({ clientId: 'a', requestId: 'x' }));
+    expect(await insertReminder(old, rem({ clientId: 'a', requestId: 'x' }))).toBe(r);
+  });
+});

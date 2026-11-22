@@ -28,6 +28,12 @@ function fakeServer() {
     nextId: 100,
     failAfter: -1, // number of successful calls before going down
     handler: undefined as undefined | ((c: Call) => unknown),
+    /** Apply the request but lose the response (network error) once. */
+    loseResponseOnce: false,
+    /** If set, awaited before answering (to force interleavings). */
+    gate: undefined as undefined | ((c: Call) => Promise<void> | undefined),
+    rows: new Map<string, number>(),
+    closed: [] as number[][],
   };
   const fetchFn = (async (input: unknown, init?: RequestInit) => {
     const headers = init?.headers as Record<string, string>;
@@ -45,6 +51,8 @@ function fakeServer() {
     calls.push(call);
     if (url.endsWith('/health')) {
       if (state.mode === '401') return json(401, { ok: false, error: 'unauthorized' });
+      if (state.mode === '403') return json(403, { ok: false, error: 'forbidden' });
+      if (state.mode === '500') return json(500, { ok: false, error: 'boom' });
       return json(200, { ok: true, version: '1', dbPath: '/x.db' });
     }
     if (state.mode === '401') return json(401, { ok: false, error: 'unauthorized' });
@@ -52,6 +60,22 @@ function fakeServer() {
     if (state.mode === '500') return json(500, { ok: false, error: 'boom' });
     if (state.mode === '400') return json(400, { ok: false, error: 'invalid args' });
     if (state.handler) return json(200, { ok: true, result: state.handler(call) });
+    if (state.gate) await state.gate(call);
+    if (call.method.startsWith('insert')) {
+      const o = call.args[0] as { clientId: string; requestId?: string };
+      const key = `${o.clientId}|${o.requestId}`;
+      let id = o.requestId ? state.rows.get(key) : undefined;
+      if (id === undefined) {
+        id = state.nextId++;
+        state.rows.set(o.requestId ? key : `anon${id}`, id);
+      }
+      if (state.loseResponseOnce) {
+        state.loseResponseOnce = false;
+        throw new TypeError('connection reset');
+      }
+      return json(200, { ok: true, result: id });
+    }
+    if (call.method === 'closeSession') state.closed.push(call.args as number[]);
     const r = call.method.startsWith('insert') ? state.nextId++ : call.method.startsWith('close') || call.method.startsWith('complete') ? null : [];
     return json(200, { ok: true, result: r });
   }) as unknown as typeof fetch;
@@ -96,6 +120,7 @@ describe('rpc store: live path', () => {
     const { srv, store } = setup();
     const id = await store.insertSession(sess);
     expect(id).toBe(100);
+    expect((srv.calls[0]!.args[0] as { requestId: string }).requestId).toMatch(/^[0-9a-f-]{36}$/);
     const c = srv.calls[0]!;
     expect(c.url).toBe('http://127.0.0.1:27183/rpc');
     expect(c.headers.Authorization).toBe(`Bearer ${TOKEN}`);
@@ -438,6 +463,148 @@ afterEach(() => {
   vi.useRealTimers();
 });
 beforeEach(() => {});
+
+describe('rpc store: idempotency and races', () => {
+  it('commit-then-timeout: retry reuses requestId, exactly one row, close lands on it', async () => {
+    const { srv, store, storage } = setup();
+    srv.state.loseResponseOnce = true;
+    const tmp = await store.insertSession(sess); // applied by server, response lost
+    expect(tmp).toBeLessThan(0);
+    expect(srv.state.rows.size).toBe(1);
+    await store.closeSession(tmp, 9);
+    await store.flush();
+    expect(srv.state.rows.size).toBe(1);
+    const ids = srv.calls.filter((c) => c.method === 'insertSession').map((c) => (c.args[0] as { requestId: string }).requestId);
+    expect(ids.length).toBe(2);
+    expect(ids[0]).toBe(ids[1]);
+    expect(srv.state.closed).toEqual([[100, 9]]);
+    expect(await createBuffer(storage).size()).toBe(0);
+  });
+
+  it('requestId persisted with the buffered entry survives a restart', async () => {
+    const { srv, store, mk, storage } = setup();
+    srv.state.mode = 'down';
+    await store.insertReminder(rem);
+    const stored = (await createBuffer(storage).list())[0]!.args[0] as { requestId: string };
+    srv.state.mode = 'up';
+    await mk().flush();
+    expect((srv.calls[0]!.args[0] as { requestId: string }).requestId).toBe(stored.requestId);
+  });
+
+  it('race (a): closeSession(-1) while flush has insert(-1) in flight is queued and lands on the real id', async () => {
+    const { srv, store, storage } = setup();
+    srv.state.mode = 'down';
+    const tmp = await store.insertSession(sess);
+    expect(tmp).toBe(-1);
+    srv.state.mode = 'up';
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    srv.state.gate = (c) => (c.method === 'insertSession' ? gate : undefined);
+    const f = store.flush();
+    for (let i = 0; i < 200; i++) await Promise.resolve();
+    expect(srv.calls.map((c) => c.method)).toEqual(['insertSession']); // in flight
+    await store.closeSession(-1, 7); // must not be sent with -1
+    expect(srv.calls.some((c) => c.method === 'closeSession')).toBe(false);
+    release();
+    await f;
+    await store.flush();
+    expect(srv.state.closed).toEqual([[100, 7]]);
+    expect(await createBuffer(storage).size()).toBe(0);
+  });
+
+  it('race (b): buffer drains between check and send; a mapped temp id is never transmitted', async () => {
+    const { srv, store } = setup();
+    srv.state.mode = 'down';
+    const tmp = await store.insertSession(sess);
+    srv.state.mode = 'up';
+    const [p1, p2] = [store.flush(), store.closeSession(tmp, 3)];
+    await Promise.all([p1, p2]);
+    await store.flush();
+    for (const c of srv.calls) if (c.method === 'closeSession') expect((c.args[0] as number) > 0).toBe(true);
+    expect(srv.state.closed).toEqual([[100, 3]]);
+  });
+
+  it('never transmits a non-positive id even if routed to send', async () => {
+    const { srv, store } = setup();
+    await store.closeSession(0, 1);
+    expect(srv.calls.some((c) => c.method === 'closeSession')).toBe(false);
+  });
+
+  it('restart mid-flush AFTER server ok but before removal: replay is deduplicated by requestId', async () => {
+    const { srv, store, mk, storage } = setup();
+    srv.state.mode = 'down';
+    await store.insertSession(sess);
+    await store.closeSession(-1, 5);
+    srv.state.mode = 'up';
+    // storage fails once when removing the acked entry => simulated crash after server ok
+    const real = storage.set.bind(storage);
+    let armed = false;
+    srv.state.gate = (c) => {
+      if (c.method === 'insertSession') armed = true;
+      return undefined;
+    };
+    storage.set = async (k, v) => {
+      if (armed) {
+        armed = false;
+        throw new Error('worker killed');
+      }
+      return real(k, v);
+    };
+    await store.flush(); // run ends in failure, entry still buffered
+    storage.set = real;
+    expect(await createBuffer(storage).size()).toBe(2);
+    await mk().flush();
+    expect(srv.state.rows.size).toBe(1); // one row despite two insert requests
+    expect(srv.state.closed).toEqual([[100, 5]]);
+  });
+
+  it('other 4xx on a write is buffered and reported unreachable', async () => {
+    const { srv, store, storage } = setup();
+    const real = srv.fetch;
+    const f404 = (async () => new Response('nope', { status: 404 })) as unknown as typeof fetch;
+    const { createRpcStore } = await import('../../src/core/store/rpc-client');
+    const s2 = createRpcStore({ getSettings: async () => settings, fetch: f404, buffer: createBuffer(storage), sleep: () => new Promise(() => {}) });
+    await expect(s2.closeSession(1, 1)).resolves.toBeUndefined();
+    expect(await createBuffer(storage).size()).toBe(1);
+    expect(await s2.hasPending()).toBe(true);
+    void real;
+  });
+
+  it('title is truncated to 4096 chars', async () => {
+    const { srv, store } = setup();
+    await store.insertSession({ ...sess, title: 'x'.repeat(10000) });
+    expect((srv.calls[0]!.args[0] as { title: string }).title.length).toBe(4096);
+  });
+
+  it('status re-probes /health when not ok and after 30s', async () => {
+    let t = 0;
+    const srv = fakeServer();
+    const store = createRpcStore({ getSettings: async () => settings, fetch: srv.fetch, buffer: createBuffer(mem()), now: () => t });
+    srv.state.mode = 'down';
+    expect(await store.status()).toBe('unreachable');
+    srv.state.mode = 'up';
+    expect(await store.status()).toBe('ok'); // re-probed although cached state was not ok
+    const n = srv.calls.length;
+    expect(await store.status()).toBe('ok');
+    expect(srv.calls.length).toBe(n); // cached
+    t = 31_000;
+    srv.state.mode = '401';
+    expect(await store.status()).toBe('unauthorized');
+  });
+
+  it('settingsChanged clears unconfigured and flushes', async () => {
+    const srv = fakeServer();
+    const cur = { ...settings, token: '' };
+    const store = createRpcStore({ getSettings: async () => cur, fetch: srv.fetch, buffer: createBuffer(mem()), sleep: () => new Promise(() => {}) });
+    await store.closeSession(1, 1);
+    expect(await store.status()).toBe('unconfigured');
+    cur.token = TOKEN;
+    await store.settingsChanged();
+    expect(srv.state.closed).toEqual([[1, 1]]);
+    expect(await store.status()).toBe('ok');
+    expect(await store.hasPending()).toBe(false);
+  });
+});
 
 describe('rpc store: default timer', () => {
   it('uses real setTimeout backoff (fake timers), no tight loop while down', async () => {
