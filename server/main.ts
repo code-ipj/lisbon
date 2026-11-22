@@ -41,7 +41,16 @@ async function main(): Promise<void> {
   }
   const cfg = await loadConfig(configDir);
   const port = flagPort ?? cfg.port;
-  const store = await createStore({ configDir });
+  let store: Awaited<ReturnType<typeof createStore>>;
+  try {
+    store = await createStore({ configDir });
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (/lock|busy|locked/i.test(msg)) {
+      throw new Error(`Cannot open the database (${msg}). Another Lisbon server may already be using this database file.`);
+    }
+    throw e;
+  }
   const server = createHttpServer(store, { token: cfg.token, port });
   server.on('error', (e: NodeJS.ErrnoException) => {
     if (e.code === 'EADDRINUSE') {
@@ -54,7 +63,10 @@ async function main(): Promise<void> {
   server.listen(port, '127.0.0.1', () => {
     process.stdout.write(`Lisbon server listening on http://127.0.0.1:${port} (database: ${store.getDbPath()})\n`);
   });
+  let shuttingDown = false;
   const shutdown = (): void => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     server.close(() => {
       void store.close().finally(() => process.exit(0));
     });

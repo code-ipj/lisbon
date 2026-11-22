@@ -1,4 +1,5 @@
 import { mkdtemp, mkdir } from 'node:fs/promises';
+import { connect } from 'node:net';
 import { request as nodeRequest, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -85,6 +86,39 @@ describe('auth and host/origin', () => {
       req.end();
     });
     expect(status).toBe(200);
+  });
+
+  it('lowercase bearer scheme is accepted', async () => {
+    const r = await fetch(`${base}/health`, { headers: { authorization: `bearer ${TOKEN}` } });
+    expect(r.status).toBe(200);
+  });
+
+  it('Origin: null is 403', async () => {
+    const r = await fetch(`${base}/health`, { headers: auth({ origin: 'null' }) });
+    expect(r.status).toBe(403);
+  });
+
+  it('duplicate Host header is rejected', async () => {
+    const text = await new Promise<string>((resolve) => {
+      const sock = connect(port, '127.0.0.1', () => {
+        sock.write(`GET /health HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nHost: evil.com\r\nAuthorization: Bearer ${TOKEN}\r\nConnection: close\r\n\r\n`);
+      });
+      let out = '';
+      sock.on('data', (d) => (out += d));
+      sock.on('close', () => resolve(out));
+      sock.on('error', () => resolve(out));
+    });
+    expect(text).toMatch(/^HTTP\/1\.1 (400|403)/);
+  });
+
+  it('every response carries Vary and no-store', async () => {
+    for (const [p, h] of [['/health', {}], ['/health', auth()], ['/nope', auth()]] as [string, Record<string, string>][]) {
+      const r = await fetch(`${base}${p}`, { headers: h });
+      expect(r.headers.get('vary')).toContain('Origin');
+      expect(r.headers.get('cache-control')).toBe('no-store');
+    }
+    const pf = await fetch(`${base}/rpc`, { method: 'OPTIONS', headers: { origin: EXT } });
+    expect(pf.headers.get('cache-control')).toBe('no-store');
   });
 
   it('web Origin is 403 even with a valid token', async () => {
@@ -201,16 +235,6 @@ describe('rpc', () => {
     expect(r2.status).toBe(400);
   });
 
-  it('body over 1 MiB is 413', async () => {
-    const r = await fetch(`${base}/rpc`, {
-      method: 'POST',
-      headers: auth({ 'content-type': 'application/json' }),
-      body: JSON.stringify({ method: 'listReminders', args: [], pad: 'x'.repeat(1024 * 1024 + 1) }),
-    }).catch(() => null);
-    // server may reset the connection after replying; accept either a 413 or a reset
-    if (r) expect(r.status).toBe(413);
-  });
-
   it('1 MiB+1 raw body gets a 413 via node http', async () => {
     const status = await new Promise<number | string>((resolve) => {
       const req = nodeRequest({ host: '127.0.0.1', port, path: '/rpc', method: 'POST', headers: auth({ 'content-type': 'application/json' }) }, (res) => {
@@ -221,6 +245,34 @@ describe('rpc', () => {
       req.end(Buffer.alloc(1024 * 1024 + 1, 0x20));
     });
     expect(status).toBe(413);
+  });
+
+  it('chunked oversize body (no Content-Length) is 413', async () => {
+    const status = await new Promise<number | string>((resolve) => {
+      const req = nodeRequest({ host: '127.0.0.1', port, path: '/rpc', method: 'POST', headers: auth({ 'content-type': 'application/json', 'transfer-encoding': 'chunked' }) }, (res) => {
+        res.resume();
+        resolve(res.statusCode ?? 0);
+      });
+      req.on('error', () => resolve('reset'));
+      const chunk = Buffer.alloc(64 * 1024, 0x20);
+      for (let i = 0; i < 17; i++) req.write(chunk);
+      req.end();
+    });
+    expect(status).toBe(413);
+  });
+
+  it('completeReminder with a null 4th arg succeeds and defaults endedTs', async () => {
+    const rid = (await (await rpc('insertReminder', [rem()])).json()).result;
+    const r = await rpc('completeReminder', [rid, true, 5, null]);
+    expect(r.status).toBe(200);
+    const list = (await (await rpc('listReminders', [])).json()).result;
+    expect(list[0].endedTs).toBeGreaterThan(1_000_000);
+  });
+
+  it('1e300 id and other unsafe values are 400', async () => {
+    expect((await rpc('closeSession', [1e300, 5])).status).toBe(400);
+    expect((await rpc('insertReminder', [rem({ goalMs: 0 })])).status).toBe(400);
+    expect((await rpc('insertSession', [sess({ startTs: -1 })])).status).toBe(400);
   });
 
   it('non-JSON content type is 415', async () => {

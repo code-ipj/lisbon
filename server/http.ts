@@ -1,5 +1,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { ServerStore } from './store';
@@ -10,11 +12,21 @@ const MAX_CLIENT_ID = 128;
 
 const VERSION: string = (() => {
   try {
-    const raw = readFileSync(new URL('../package.json', import.meta.url), 'utf8');
-    return String((JSON.parse(raw) as { version?: unknown }).version ?? 'unknown');
+    let dir = dirname(fileURLToPath(import.meta.url));
+    for (let i = 0; i < 6; i++) {
+      try {
+        const raw = readFileSync(join(dir, 'package.json'), 'utf8');
+        return String((JSON.parse(raw) as { version?: unknown }).version ?? 'unknown');
+      } catch {
+        const up = dirname(dir);
+        if (up === dir) break;
+        dir = up;
+      }
+    }
   } catch {
-    return 'unknown';
+    /* fall through */
   }
+  return 'unknown';
 })();
 
 class HttpError extends Error {
@@ -27,12 +39,17 @@ const INVALID = (): HttpError => new HttpError(400, { ok: false, error: 'invalid
 // ---- argument validators: return cleaned arguments or throw INVALID ----
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 const num = (v: unknown): number => {
-  if (typeof v !== 'number' || !Number.isFinite(v)) throw INVALID();
+  if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) throw INVALID();
   return v;
+};
+const posNum = (v: unknown): number => {
+  const n = num(v);
+  if (n <= 0) throw INVALID();
+  return n;
 };
 const numOrNull = (v: unknown): number | null => (v === null ? null : num(v));
 const id = (v: unknown): number => {
-  if (typeof v !== 'number' || !Number.isInteger(v) || v <= 0) throw INVALID();
+  if (typeof v !== 'number' || !Number.isSafeInteger(v) || v <= 0) throw INVALID();
   return v;
 };
 const str = (v: unknown): string => {
@@ -72,7 +89,7 @@ const validators: Record<string, Validator> = {
     if (!isObj(o)) throw INVALID();
     if (o.achieved !== null && typeof o.achieved !== 'boolean') throw INVALID();
     return [{
-      targetUrl: str(o.targetUrl), goalMs: num(o.goalMs), awayMs: num(o.awayMs), createdTs: num(o.createdTs),
+      targetUrl: str(o.targetUrl), goalMs: posNum(o.goalMs), awayMs: posNum(o.awayMs), createdTs: num(o.createdTs),
       endedTs: numOrNull(o.endedTs), focusedMs: num(o.focusedMs), achieved: o.achieved, clientId: clientId(o.clientId),
     }];
   },
@@ -80,7 +97,7 @@ const validators: Record<string, Validator> = {
     arity(a, 3, 4);
     if (typeof a[1] !== 'boolean') throw INVALID();
     const out: unknown[] = [id(a[0]), a[1], num(a[2])];
-    if (a.length === 4 && a[3] !== undefined) out.push(num(a[3]));
+    if (a.length === 4 && a[3] !== undefined && a[3] !== null) out.push(num(a[3]));
     return out;
   },
   listReminders: (a) => {
@@ -102,7 +119,7 @@ function sha256(s: string): Buffer {
 }
 
 function tokenOk(header: string | undefined, token: string): boolean {
-  const m = /^Bearer (.*)$/.exec(header ?? '');
+  const m = /^bearer (.*)$/i.exec(header ?? '');
   const given = sha256(m ? m[1]! : '');
   const ok = timingSafeEqual(given, sha256(token));
   return ok && m !== null;
@@ -146,6 +163,8 @@ function readJson(req: IncomingMessage): Promise<unknown> {
 
 export function createHttpServer(store: ServerStore, cfg: { token: string; port: number }): Server {
   const server: Server = createServer((req, res) => {
+    res.setHeader('vary', 'Origin');
+    res.setHeader('cache-control', 'no-store');
     handle(req, res).catch((e: unknown) => {
       if (e instanceof HttpError) return send(res, e.status, e.body, e.closeConn, req);
       console.error('Lisbon server internal error:', e instanceof Error ? e.message : 'unknown');
@@ -163,7 +182,6 @@ export function createHttpServer(store: ServerStore, cfg: { token: string; port:
       res.writeHead(status, {
         'content-type': 'application/json',
         'content-length': Buffer.byteLength(text),
-        'cache-control': 'no-store',
         ...(closeConn ? { connection: 'close' } : {}),
       });
       res.end(text);
@@ -174,7 +192,8 @@ export function createHttpServer(store: ServerStore, cfg: { token: string; port:
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const actual = (server.address() as AddressInfo | null)?.port ?? cfg.port;
     const host = req.headers.host;
-    if (host !== `127.0.0.1:${actual}` && host !== `localhost:${actual}`) return send(res, 403);
+    const hostCount = req.rawHeaders.filter((h, i) => i % 2 === 0 && h.toLowerCase() === 'host').length;
+    if (hostCount !== 1 || host !== `127.0.0.1:${actual}` && host !== `localhost:${actual}`) return send(res, 403);
 
     const origin = req.headers.origin;
     let allowed: string | null = null;
@@ -182,7 +201,6 @@ export function createHttpServer(store: ServerStore, cfg: { token: string; port:
       if (!origin.startsWith('chrome-extension://') && !origin.startsWith('moz-extension://')) return send(res, 403);
       allowed = origin;
       res.setHeader('access-control-allow-origin', origin);
-      res.setHeader('vary', 'Origin');
     }
 
     if (req.method === 'OPTIONS') {
@@ -237,5 +255,9 @@ export function createHttpServer(store: ServerStore, cfg: { token: string; port:
     }
   }
 
+  server.headersTimeout = 10_000;
+  server.requestTimeout = 30_000;
+  server.keepAliveTimeout = 5_000;
+  server.maxConnections = 64;
   return server;
 }
