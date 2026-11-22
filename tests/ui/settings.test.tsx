@@ -12,7 +12,7 @@ import { App as Popup, type PopupApi } from '../../src/ui/popup/App';
 import { ConnectionBanner } from '../../src/ui/ConnectionBanner';
 import { NOT_LISBON, browserClientId, createReader, getReader, openOrFocus, type TabsApi } from '../../src/ui/data';
 import type { LegacyApi } from '../../src/ui/settings/LegacyImport';
-import { healthNotice, pathNotice, permissionPattern } from '../../src/ui/settings/state';
+import { deleteLegacyText, healthNotice, pathNotice, permissionPattern } from '../../src/ui/settings/state';
 import { StoreUnavailableError, type ConnectionStatus } from '../../src/core/store/types';
 
 const host = document.createElement('div');
@@ -483,6 +483,9 @@ describe('legacy import card', () => {
     const body = q('#legacy-confirm-body').textContent!;
     expect(body).toContain('lisbon.db and lisbon.db-wal');
     expect(body).toContain('cannot be undone');
+    expect(body).toContain('(3 rows read)');
+    expect(body).toContain('2 rows that were not imported (still open or damaged) will also be deleted.');
+    expect(q('#legacy-notice').textContent).toContain('Read 3 rows from the old database.');
     await click(btn('Cancel'));
     expect(legacy.remove).not.toHaveBeenCalled();
 
@@ -507,6 +510,21 @@ describe('legacy import card', () => {
     await click(btn("Import this browser's old data"));
     expect(legacy.read).not.toHaveBeenCalled();
     expect(q('#legacy-notice').textContent).toContain('server URL and token');
+  });
+});
+
+describe('deleteLegacyText', () => {
+  const files = ['lisbon.db', 'lisbon.db-wal'];
+  it('stays plain when every row was imported', () => {
+    const t = deleteLegacyText(files, { read: 5, open: 0, invalid: 0 }).body.join(' ');
+    expect(t).toContain('(5 rows read)');
+    expect(t).not.toContain('not imported');
+  });
+  it('warns about rows that were not imported', () => {
+    expect(deleteLegacyText(files, { read: 5, open: 0, invalid: 1 }).body).toContain(
+      '1 row that was not imported (still open or damaged) will also be deleted.',
+    );
+    expect(deleteLegacyText(files, { read: 5, open: 2, invalid: 1 }).body.join(' ')).toContain('3 rows that were not imported');
   });
 });
 

@@ -10,7 +10,7 @@ import {
 import type { ImportResult, ImportRows } from '../../core/store/types';
 import { browserClientId, type Conn } from '../data';
 import { NoticeView } from './Notice';
-import { deleteLegacyText, importNotice, type Notice } from './state';
+import { deleteLegacyText, importNotice, type ImportCounts, type Notice } from './state';
 
 export interface LegacyApi {
   present(): Promise<boolean>;
@@ -44,6 +44,7 @@ export function LegacyImport({ api, getConn, fetch: f, disabled }: {
   const [phase, setPhase] = useState<Phase>('checking');
   const [progress, setProgress] = useState<ImportProgress | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
+  const [counts, setCounts] = useState<ImportCounts | null>(null);
   const confirmRef = useRef<HTMLButtonElement>(null);
   const deleteRef = useRef<HTMLButtonElement>(null);
 
@@ -80,7 +81,12 @@ export function LegacyImport({ api, getConn, fetch: f, disabled }: {
     try {
       const clientId = await api.clientId();
       const r = await api.post(conn, clientId, data.rows, f, setProgress);
-      setNotice(importNotice({ ...r, open: data.open, invalid: data.invalid }));
+      const c: ImportCounts = {
+        ...r, open: data.open, invalid: data.invalid,
+        read: data.rows.sessions.length + data.rows.reminders.length + data.open + data.invalid,
+      };
+      setCounts(c);
+      setNotice(importNotice(c));
       setPhase('imported');
     } catch (e) {
       setNotice({
@@ -112,7 +118,7 @@ export function LegacyImport({ api, getConn, fetch: f, disabled }: {
   }
 
   const busy = disabled || phase === 'reading' || phase === 'importing' || phase === 'deleting';
-  const ct = deleteLegacyText(LEGACY_FILES);
+  const ct = deleteLegacyText(LEGACY_FILES, counts ?? { read: 0, open: 0, invalid: 0 });
 
   return (
     <section class="card stack" aria-labelledby="h-legacy" aria-busy={busy}>

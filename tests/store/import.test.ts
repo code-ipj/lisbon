@@ -266,3 +266,152 @@ describe('postImport against a real server', () => {
   });
 });
 
+
+// ---- hand-crafted WAL images -------------------------------------------------------------------
+
+function walSum(data: Uint8Array, be: boolean, s0: number, s1: number): [number, number] {
+  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  for (let i = 0; i < data.length; i += 8) {
+    s0 = (s0 + dv.getUint32(i, !be) + s1) >>> 0;
+    s1 = (s1 + dv.getUint32(i + 4, !be) + s0) >>> 0;
+  }
+  return [s0, s1];
+}
+
+interface WalOpts {
+  be?: boolean;
+  magic?: number;
+  walPageSize?: number;
+  salts?: [number, number];
+  /** Salts written into the frames (default: the header salts). */
+  frameSalts?: [number, number];
+  badHeaderSum?: boolean;
+  /** Flip a byte of the last frame's page after its checksum was computed. */
+  corruptLast?: boolean;
+}
+
+function buildWal(pageSize: number, frames: { pgno: number; data: Uint8Array; dbSize: number }[], o: WalOpts = {}): Uint8Array {
+  const be = o.be ?? false;
+  const [salt1, salt2] = o.salts ?? [0x1234, 0x5678];
+  const [fs1, fs2] = o.frameSalts ?? [salt1, salt2];
+  const out = new Uint8Array(32 + frames.length * (24 + pageSize));
+  const dv = new DataView(out.buffer);
+  dv.setUint32(0, o.magic ?? (be ? 0x377f0683 : 0x377f0682));
+  dv.setUint32(4, 3007000);
+  dv.setUint32(8, o.walPageSize ?? pageSize);
+  dv.setUint32(12, 0);
+  dv.setUint32(16, salt1);
+  dv.setUint32(20, salt2);
+  let [s0, s1] = walSum(out.subarray(0, 24), be, 0, 0);
+  dv.setUint32(24, o.badHeaderSum ? s0 ^ 1 : s0);
+  dv.setUint32(28, s1);
+  frames.forEach((f, i) => {
+    const off = 32 + i * (24 + pageSize);
+    dv.setUint32(off, f.pgno);
+    dv.setUint32(off + 4, f.dbSize);
+    dv.setUint32(off + 8, fs1);
+    dv.setUint32(off + 12, fs2);
+    out.set(f.data, off + 24);
+    [s0, s1] = walSum(out.subarray(off, off + 8), be, s0, s1);
+    [s0, s1] = walSum(out.subarray(off + 24, off + 24 + pageSize), be, s0, s1);
+    dv.setUint32(off + 16, s0);
+    dv.setUint32(off + 20, s1);
+  });
+  if (o.corruptLast && frames.length) out[out.length - 1] ^= 0xff;
+  return out;
+}
+
+describe('legacy SQLite reader: WAL validation', () => {
+  /** base = checkpointed file; frames = the pages that turn base into `next` (one committed transaction). */
+  async function fixture() {
+    const path = join(tmp, 'w.db');
+    const c = await connect(path);
+    for (const s of LEGACY_SCHEMA) await c.exec(s);
+    for (let i = 0; i < 50; i++) await ins(c, [`https://e.com/${i}`, 'e.com', 't'.repeat(i), i + 1, i + 2]);
+    await run(c, 'PRAGMA wal_checkpoint(TRUNCATE)');
+    const base = new Uint8Array(await readFile(path));
+    for (let i = 50; i < 200; i++) await ins(c, [`https://e.com/${i}`, 'e.com', 't'.repeat(i), i + 1, i + 2]);
+    await run(c, 'PRAGMA wal_checkpoint(TRUNCATE)');
+    await c.close();
+    const next = new Uint8Array(await readFile(path));
+    const pageSize = (base[16]! << 8) | base[17]!;
+    const n = next.length / pageSize;
+    const frames: { pgno: number; data: Uint8Array; dbSize: number }[] = [];
+    for (let p = 1; p <= n; p++) {
+      const page = next.subarray((p - 1) * pageSize, p * pageSize);
+      const old = base.subarray((p - 1) * pageSize, p * pageSize);
+      if (old.length !== page.length || old.some((b, i) => b !== page[i])) frames.push({ pgno: p, data: page, dbSize: 0 });
+    }
+    frames.at(-1)!.dbSize = n;
+    const baseRows = openLegacyDb(base).rows('sessions');
+    const nextRows = openLegacyDb(next).rows('sessions');
+    expect(baseRows).toHaveLength(50);
+    expect(nextRows).toHaveLength(200);
+    return { base, pageSize, frames, baseRows, nextRows };
+  }
+
+  it('applies a committed transaction from a little-endian or big-endian checksum WAL', async () => {
+    const f = await fixture();
+    expect(openLegacyDb(f.base, buildWal(f.pageSize, f.frames)).rows('sessions')).toEqual(f.nextRows);
+    expect(openLegacyDb(f.base, buildWal(f.pageSize, f.frames, { be: true })).rows('sessions')).toEqual(f.nextRows);
+  });
+
+  it('ignores frames with stale salts left over from before a WAL reset', async () => {
+    const f = await fixture();
+    const wal = buildWal(f.pageSize, f.frames, { salts: [7, 8], frameSalts: [1, 2] });
+    expect(openLegacyDb(f.base, wal).rows('sessions')).toEqual(f.baseRows);
+  });
+
+  it('drops a transaction whose frame has matching salts but a failing checksum', async () => {
+    const f = await fixture();
+    const wal = buildWal(f.pageSize, f.frames, { corruptLast: true });
+    expect(openLegacyDb(f.base, wal).rows('sessions')).toEqual(f.baseRows);
+  });
+
+  it('treats a WAL shorter than its header as absent', async () => {
+    const f = await fixture();
+    expect(openLegacyDb(f.base, new Uint8Array(31).fill(9)).rows('sessions')).toEqual(f.baseRows);
+  });
+
+  it('rejects a WAL with a bad magic, a mismatched page size or a bad header checksum', async () => {
+    const f = await fixture();
+    for (const o of [{ magic: 0xdeadbeef }, { walPageSize: f.pageSize * 2 }, { badHeaderSum: true }] as WalOpts[]) {
+      expect(() => openLegacyDb(f.base, buildWal(f.pageSize, f.frames, o)), JSON.stringify(o)).toThrow(LegacyFormatError);
+    }
+    // readLegacy surfaces it, so the UI never reaches the delete offer.
+    const dir = fakeDir({ [LEGACY_FILES[0]]: f.base, [LEGACY_FILES[1]]: buildWal(f.pageSize, f.frames, { badHeaderSum: true }) });
+    await expect(readLegacy(dir)).rejects.toBeInstanceOf(LegacyFormatError);
+  });
+});
+
+describe('legacy SQLite reader: integers and corrupt cells', () => {
+  it('reads 8-byte integers exactly and refuses ones a Number cannot hold', async () => {
+    const { db, wal } = await makeLegacy(async (c) => {
+      await c.exec("INSERT INTO sessions (url, domain, title, start_ts, end_ts) VALUES ('a', 'a', 'a', -9007199254740991, 9007199254740991)");
+    });
+    const [row] = openLegacyDb(db, wal).rows('sessions');
+    expect(row!.start_ts).toBe(-9007199254740991);
+    expect(row!.end_ts).toBe(9007199254740991);
+
+    const big = await makeLegacy(async (c) => {
+      await c.exec("INSERT INTO sessions (url, domain, title, start_ts, end_ts) VALUES ('a', 'a', 'a', 9223372036854775807, 1)");
+    });
+    expect(() => openLegacyDb(big.db, big.wal).rows('sessions')).toThrow(/too large/);
+  });
+
+  it('rejects a cell whose payload size exceeds the database', async () => {
+    const path = join(tmp, 'cell.db');
+    const c = await connect(path);
+    await c.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)');
+    await run(c, "INSERT INTO t (v) VALUES ('hello')");
+    await run(c, 'PRAGMA wal_checkpoint(TRUNCATE)');
+    await c.close();
+    const db = new Uint8Array(await readFile(path));
+    const pageSize = (db[16]! << 8) | db[17]!;
+    const root = pageSize; // table t is rooted at page 2
+    expect(db[root]).toBe(0x0d);
+    const cell = root + ((db[root + 8]! << 8) | db[root + 9]!);
+    db.set([0x87, 0xff, 0xff, 0x7f], cell); // payload size varint of ~16 MiB
+    expect(() => openLegacyDb(db).rows('t')).toThrow(/cell larger than the database/);
+  });
+});

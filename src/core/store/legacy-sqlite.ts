@@ -29,18 +29,29 @@ function u32(b: Uint8Array, o: number): number {
   return ((b[o]! << 24) >>> 0) + (b[o + 1]! << 16) + (b[o + 2]! << 8) + b[o + 3]!;
 }
 
-/** SQLite varint: 1..9 bytes, big-endian 7-bit groups, the 9th byte contributes 8 bits. */
+/** BigInt -> Number, refusing values a Number cannot hold exactly. */
+function safeNumber(v: bigint): number {
+  if (v > BigInt(Number.MAX_SAFE_INTEGER) || v < BigInt(Number.MIN_SAFE_INTEGER)) {
+    throw new LegacyFormatError('integer too large to read exactly');
+  }
+  return Number(v);
+}
+
+/**
+ * SQLite varint: 1..9 bytes, big-endian 7-bit groups, the 9th byte contributes 8 bits.
+ * Computed exactly (BigInt) and interpreted as a signed 64-bit value, like SQLite.
+ */
 function varint(b: Uint8Array, o: number): [value: number, size: number] {
-  let v = 0;
+  let v = 0n;
   for (let i = 0; i < 8; i++) {
     const c = b[o + i];
     if (c === undefined) throw new LegacyFormatError('truncated varint');
-    v = v * 128 + (c & 0x7f);
-    if (c < 0x80) return [v, i + 1];
+    v = (v << 7n) | BigInt(c & 0x7f);
+    if (c < 0x80) return [safeNumber(v), i + 1];
   }
   const c = b[o + 8];
   if (c === undefined) throw new LegacyFormatError('truncated varint');
-  return [v * 256 + c, 9];
+  return [safeNumber(BigInt.asIntN(64, (v << 8n) | BigInt(c))), 9];
 }
 
 /** WAL checksum over `data` (length multiple of 8), seeded with s0/s1. */
@@ -53,20 +64,26 @@ function walChecksum(data: Uint8Array, bigEndian: boolean, s0: number, s1: numbe
   return [s0, s1];
 }
 
-/** Page number -> page bytes from the last committed WAL transaction. Invalid/uncommitted frames are ignored. */
+/**
+ * Page number -> page bytes from the last committed WAL transaction. Frames from an older WAL
+ * generation (other salts), uncommitted frames and a torn tail (bad checksum) are ignored, as SQLite
+ * does. A missing or shorter-than-header WAL means "no WAL". A WAL with a full header that is not
+ * valid (magic, page size, header checksum) throws: silently ignoring it could drop committed rows
+ * that exist only in the WAL, and the user is then offered to delete the files.
+ */
 function readWal(wal: Uint8Array | undefined, pageSize: number): Map<number, Uint8Array> {
   const pages = new Map<number, Uint8Array>();
   if (!wal || wal.length < 32) return pages;
   const magic = u32(wal, 0);
-  if (magic !== WAL_MAGIC_LE && magic !== WAL_MAGIC_BE) return pages;
+  if (magic !== WAL_MAGIC_LE && magic !== WAL_MAGIC_BE) throw new LegacyFormatError('the WAL file is not valid (bad magic)');
   const be = magic === WAL_MAGIC_BE;
   let walPageSize = u32(wal, 8);
   if (walPageSize === 1) walPageSize = 65536;
-  if (walPageSize !== pageSize) return pages; // stale WAL from another database layout: ignore
+  if (walPageSize !== pageSize) throw new LegacyFormatError('the WAL file does not match the database (page size)');
   const salt1 = u32(wal, 16);
   const salt2 = u32(wal, 20);
   let [s0, s1] = walChecksum(wal.subarray(0, 24), be, 0, 0);
-  if (s0 !== u32(wal, 24) || s1 !== u32(wal, 28)) return pages;
+  if (s0 !== u32(wal, 24) || s1 !== u32(wal, 28)) throw new LegacyFormatError('the WAL file is not valid (header checksum)');
 
   let pending = new Map<number, Uint8Array>();
   const frameSize = 24 + pageSize;
@@ -144,6 +161,8 @@ export function openLegacyDb(file: Uint8Array, wal?: Uint8Array): LegacyDb {
   const enc = walPages.get(1) ?? file;
   if (u32(enc, 56) > 1) throw new LegacyFormatError('only UTF-8 databases are supported');
   const utf8 = new TextDecoder('utf-8');
+  // No cell can hold more bytes than the database and WAL images together.
+  const maxPayload = file.length + walPages.size * pageSize;
 
   function page(n: number): Uint8Array {
     const w = walPages.get(n);
@@ -154,6 +173,7 @@ export function openLegacyDb(file: Uint8Array, wal?: Uint8Array): LegacyDb {
   }
 
   function payload(p: Uint8Array, off: number, total: number): Uint8Array {
+    if (total < 0 || total > maxPayload) throw new LegacyFormatError('cell larger than the database');
     const maxLocal = usable - 35;
     if (total <= maxLocal) return p.subarray(off, off + total);
     const minLocal = Math.floor(((usable - 12) * 32) / 255) - 23;
@@ -187,10 +207,10 @@ export function openLegacyDb(file: Uint8Array, wal?: Uint8Array): LegacyDb {
       if (t === 0) vals.push(null);
       else if (t >= 1 && t <= 6) {
         const len = [0, 1, 2, 3, 4, 6, 8][t]!;
-        let v = 0;
-        for (let i = 0; i < len; i++) v = v * 256 + buf[d + i]!;
-        if (buf[d]! & 0x80) v -= 2 ** (8 * len); // two's complement sign
-        vals.push(v);
+        if (d + len > buf.length) throw new LegacyFormatError('truncated record');
+        let v = 0n;
+        for (let i = 0; i < len; i++) v = (v << 8n) | BigInt(buf[d + i]!);
+        vals.push(safeNumber(BigInt.asIntN(8 * len, v))); // two's complement sign
         d += len;
       } else if (t === 7) {
         vals.push(dv.getFloat64(d));
