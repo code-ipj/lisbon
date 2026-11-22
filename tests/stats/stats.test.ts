@@ -177,3 +177,23 @@ describe('sortRows', () => {
     expect(sortRows([], 'v' as never, 'asc')).toEqual([]);
   });
 });
+
+describe('edge cases', () => {
+  it('endTs < startTs counts 0ms and is skipped', () => {
+    const bad = [s('https://a.com/', 100, 50)];
+    expect(byDomain(bad, 200)).toEqual([]);
+    expect(byUrl(bad, 200)).toEqual([]);
+    expect(timeline(bad, 'hour', { from: 0, to: 2 * HOUR }, 200).map((b) => b.ms)).toEqual([0, 0]);
+  });
+  it('byDomain: open session that began before the range is clipped to [from, now]', () => {
+    const range = { from: 100, to: 1000 };
+    expect(byDomain([s('https://a.com/', 10, null)], 400, range)).toEqual([
+      { domain: 'a.com', ms: 300, visits: 1 },
+    ]);
+  });
+  it('sortRows string asc and NaN does not throw', () => {
+    const rows = [{ n: 'b', v: NaN }, { n: 'a', v: 1 }, { n: 'c', v: 0 }];
+    expect(sortRows(rows, 'n', 'asc').map((r) => r.n)).toEqual(['a', 'b', 'c']);
+    expect(() => sortRows(rows, 'v', 'asc')).not.toThrow();
+  });
+});

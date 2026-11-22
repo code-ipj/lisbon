@@ -74,13 +74,17 @@ export function byUrl(sessions: Session[], now: number, range?: Range): UrlRow[]
 /** Zero-filled buckets covering [range.from, range.to); bucket edges use local-time setters (DST-safe). */
 export function timeline(sessions: Session[], bucket: Bucket, range: Range, now: number): TimelineBucket[] {
   const starts: number[] = [];
-  const d = new Date(range.from);
-  while (d.getTime() < range.to) {
-    starts.push(d.getTime());
-    if (bucket === 'hour') d.setHours(d.getHours() + 1);
-    else d.setDate(d.getDate() + 1);
-    // Guard against a non-advancing step (e.g. a DST fall-back hour edge).
-    if (d.getTime() <= starts[starts.length - 1]) d.setTime(starts[starts.length - 1] + 3_600_000);
+  if (bucket === 'hour') {
+    // Real elapsed hours: DST days naturally yield 23 or 25 buckets.
+    for (let t = range.from; t < range.to; t += 3_600_000) starts.push(t);
+  } else {
+    // Calendar days computed from the start date (not by accumulating), so edges match rangeFor.
+    const f = new Date(range.from);
+    for (let i = 0; ; i++) {
+      const t = new Date(f.getFullYear(), f.getMonth(), f.getDate() + i).getTime();
+      if (t >= range.to) break;
+      starts.push(t);
+    }
   }
   const out = starts.map((start, i) => ({
     start,
@@ -121,8 +125,9 @@ export function sortRows<T, K extends keyof T>(rows: T[], key: K, dir: 'asc' | '
     .sort((x, y) => {
       const a = x.row[key];
       const b = y.row[key];
-      const c =
-        typeof a === 'number' && typeof b === 'number' ? a - b : String(a).localeCompare(String(b));
+      let c: number;
+      if (typeof a === 'number' && typeof b === 'number') c = a < b ? -1 : a > b ? 1 : 0;
+      else c = String(a).localeCompare(String(b));
       return c !== 0 ? c * sign : x.i - y.i;
     })
     .map((e) => e.row);
