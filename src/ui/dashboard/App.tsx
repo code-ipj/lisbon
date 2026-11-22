@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState } from 'preact/hooks';
 import type { Reminder, Session } from '../../core/types';
 import type { Range } from '../../core/stats/stats';
-import { listReminders, sessionsInRange } from '../../core/db/queries';
-import { getDb } from '../data';
+import { StoreUnavailableError, type ConnectionStatus } from '../../core/store/types';
+import { ConnectionBanner } from '../ConnectionBanner';
+import { getReader, openSettings as defaultOpenSettings } from '../data';
 import { formatDateTime, formatDuration, formatSpent, isHttpUrl, shortUrl } from '../format';
 import { ThemeToggle } from '../ThemeToggle';
 import { BarChart, TimelineChart } from './Charts';
@@ -15,8 +16,8 @@ export interface DashboardData { sessions: Session[]; reminders: Reminder[] }
 export type Loader = (range: Range) => Promise<DashboardData>;
 
 export const defaultLoader: Loader = async (range) => {
-  const db = getDb();
-  const [sessions, reminders] = await Promise.all([sessionsInRange(db, range.from, range.to), listReminders(db)]);
+  const r = getReader();
+  const [sessions, reminders] = await Promise.all([r.sessionsInRange(range.from, range.to), r.listReminders()]);
   return { sessions, reminders };
 };
 
@@ -39,10 +40,15 @@ const saveMode = (m: ViewMode) => {
   }
 };
 
-export function App({ load = defaultLoader, now = Date.now, charts = true }: { load?: Loader; now?: () => number; charts?: boolean }) {
+export function App({
+  load = defaultLoader, now = Date.now, charts = true, openSettings = defaultOpenSettings,
+}: { load?: Loader; now?: () => number; charts?: boolean; openSettings?: () => void }) {
   const [view, setView] = useState<ViewState>(() => setMode(initialView, savedMode()));
   const [data, setData] = useState<DashboardData | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Connection problems (server down, wrong token, not set up) get a banner with instructions
+  // instead of the generic load error; the last good data stays on screen.
+  const [conn, setConn] = useState<ConnectionStatus | null>(null);
   const [tick, setTick] = useState(0);
 
   // Light auto-refresh: every 5 s while the page is visible, and at once when it becomes visible or
@@ -55,9 +61,15 @@ export function App({ load = defaultLoader, now = Date.now, charts = true }: { l
       inflight = true;
       try {
         const d = await load(queryArgs(view, now()));
-        if (alive) { setData(d); setError(null); setTick((t) => t + 1); }
+        if (alive) { setData(d); setError(null); setConn('ok'); setTick((t) => t + 1); }
       } catch (e) {
-        if (alive) setError(String(e instanceof Error ? e.message : e));
+        if (!alive) return;
+        if (e instanceof StoreUnavailableError) {
+          setConn(e.status);
+          setError(null);
+        } else {
+          setError(String(e instanceof Error ? e.message : e));
+        }
       } finally {
         inflight = false;
       }
@@ -117,10 +129,12 @@ export function App({ load = defaultLoader, now = Date.now, charts = true }: { l
               </button>
             ))}
           </div>
+          <button type="button" onClick={openSettings}>Settings</button>
           <ThemeToggle />
         </div>
       </header>
 
+      <ConnectionBanner status={conn} onOpenSettings={openSettings} />
       {error && <p class="error" role="alert">Could not load data: {error}</p>}
 
       <section class="card" aria-labelledby="h-domains">
@@ -132,7 +146,9 @@ export function App({ load = defaultLoader, now = Date.now, charts = true }: { l
           <label for="filter">Filter</label>
           <input id="filter" type="search" placeholder="domain, URL or title" value={view.filter} onInput={(e) => setView({ ...view, filter: (e.target as HTMLInputElement).value })} />
         </div>
-        {data === null && !error ? (
+        {data === null && conn !== null && conn !== 'ok' ? (
+          <p class="empty">Your activity appears here once Lisbon is connected to its server.</p>
+        ) : data === null && !error ? (
           <p class="empty">Loading…</p>
         ) : rowCount === 0 ? (
           <p class="empty">{view.filter.trim() ? 'No activity matches this filter.' : 'No activity recorded for this period yet.'}</p>
@@ -201,7 +217,7 @@ export function App({ load = defaultLoader, now = Date.now, charts = true }: { l
       <section class="card" aria-labelledby="h-rem">
         <h2 id="h-rem">Attention reminders</h2>
         {reminders.length === 0 ? (
-          <p class="empty">No reminders yet. Start one from the toolbar popup.</p>
+          <p class="empty">{data === null && conn !== null && conn !== 'ok' ? 'Reminders appear here once Lisbon is connected to its server.' : 'No reminders yet. Start one from the toolbar popup.'}</p>
         ) : (
           <ul class="reminders">
             {reminders.map((r) => {

@@ -97,3 +97,16 @@ button[aria-pressed='true'], button[aria-checked='true'] { background: var(--acc
 .badge.pending { color: var(--pending); background: var(--pending-bg); }
 .empty { padding: 18px; text-align: center; color: var(--muted); border: 1px dashed var(--border); border-radius: var(--radius); }
 .error { color: var(--bad); background: var(--bad-bg); padding: 8px 10px; border-radius: var(--radius); }
+
+/* Connection banner (dashboard and popup). */
+.link-btn { font-weight: 600; background: none; border: none; color: var(--accent); text-decoration: underline; justify-self: start; padding: 2px; }
+.link-btn:hover { background: none; }
+code.cmd { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 4px; padding: 1px 5px; user-select: all; white-space: nowrap; color: var(--text); }
+.banner { border: 1px solid var(--pending); border-left-width: 4px; background: var(--pending-bg); border-radius: var(--radius); padding: 12px 14px; display: grid; gap: 6px; }
+.banner h2 { color: var(--pending); font-size: 15px; }
+.banner p { margin: 0; }
+.banner.banner-unauthorized { border-color: var(--bad); background: var(--bad-bg); }
+.banner.banner-unauthorized h2 { color: var(--bad); }
+.banner.compact { padding: 10px 12px; gap: 4px; }
+.banner.compact h2 { font-size: 14px; }
+.banner .link-btn { justify-self: start; padding: 2px 0; }

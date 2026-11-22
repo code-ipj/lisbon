@@ -3,7 +3,7 @@ import { basename, dirname, isAbsolute, normalize, resolve } from 'node:path';
 import * as q from '../src/core/db/queries';
 import { migrate } from '../src/core/db/schema';
 import type { Store } from '../src/core/store/types';
-import { loadConfig, saveConfig, type Config } from './config';
+import { loadConfig, saveConfig, type Config, type ConfigEnv } from './config';
 import { openNodeDb, type NodeDb } from './db';
 
 export interface ServerStore extends Store {
@@ -58,10 +58,12 @@ async function validateNewPath(input: string): Promise<string> {
 
 export async function createStore(opts: {
   configDir: string;
+  /** Config env (platform, home, dbDefault); defaults to the process environment. */
+  env?: ConfigEnv;
   /** Injected in tests; defaults to the atomic saveConfig. */
   writeConfig?: (dir: string, cfg: Config) => Promise<void>;
 }): Promise<ServerStore> {
-  const cfg = await loadConfig(opts.configDir);
+  const cfg = await loadConfig(opts.configDir, opts.env);
   let dbPath = cfg.dbPath;
   const writeConfig = opts.writeConfig ?? saveConfig;
   await mkdir(dirname(dbPath), { recursive: true });
@@ -92,7 +94,7 @@ export async function createStore(opts: {
       run(async () => {
         const target = await validateNewPath(path);
         if (target === dbPath) return;
-        const current = await loadConfig(opts.configDir); // throws ConfigError on a corrupt file: never rewrite it
+        const current = await loadConfig(opts.configDir, opts.env); // throws ConfigError on a corrupt file: never rewrite it
         const next = await openNodeDb(target);
         try {
           await migrate(next);

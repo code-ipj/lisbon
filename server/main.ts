@@ -1,14 +1,15 @@
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
-import { ConfigError, defaultConfigDir, loadConfig } from './config';
+import { ConfigError, defaultConfigDir, defaultDbPathFor, loadConfig, type ConfigEnv } from './config';
 import { createHttpServer } from './http';
 import { installService, uninstallService } from './service';
 import { createStore } from './store';
 
-function parseArgs(argv: string[]): { cmd: string; port?: number; configDir: string; enable: boolean; apply: boolean } {
+function parseArgs(argv: string[]): { cmd: string; port?: number; configDir: string; configDirGiven: boolean; enable: boolean; apply: boolean } {
   const cmd = argv[0] ?? '';
   let port: number | undefined;
   let configDir = defaultConfigDir(process.platform, homedir());
+  let configDirGiven = false;
   let enable = false;
   let apply = false;
   for (let i = 1; i < argv.length; i++) {
@@ -22,6 +23,7 @@ function parseArgs(argv: string[]): { cmd: string; port?: number; configDir: str
       const v = argv[++i];
       if (!v) throw new Error('--config-dir needs a directory');
       configDir = v;
+      configDirGiven = true;
     } else if (a === '--enable' && cmd === 'install-service') {
       enable = true;
     } else if (a === '--apply' && cmd === 'uninstall-service') {
@@ -30,11 +32,17 @@ function parseArgs(argv: string[]): { cmd: string; port?: number; configDir: str
       throw new Error(`Unknown argument: ${a}`);
     }
   }
-  return { cmd, port, configDir, enable, apply };
+  return { cmd, port, configDir, configDirGiven, enable, apply };
 }
 
 async function main(): Promise<void> {
-  const { cmd, port: flagPort, configDir, enable, apply } = parseArgs(process.argv.slice(2));
+  const { cmd, port: flagPort, configDir, configDirGiven, enable, apply } = parseArgs(process.argv.slice(2));
+  const home = homedir();
+  const env: ConfigEnv = {
+    platform: process.platform,
+    home,
+    dbDefault: defaultDbPathFor({ configDir, explicit: configDirGiven, platform: process.platform, home }),
+  };
   if (cmd === 'install-service') {
     await installService({
       home: homedir(), platform: process.platform, nodePath: process.execPath,
@@ -48,22 +56,22 @@ async function main(): Promise<void> {
     return;
   }
   if (cmd === 'token') {
-    process.stdout.write(`${(await loadConfig(configDir)).token}\n`);
+    process.stdout.write(`${(await loadConfig(configDir, env)).token}\n`);
     return;
   }
   if (cmd === 'path') {
-    process.stdout.write(`${(await loadConfig(configDir)).dbPath}\n`);
+    process.stdout.write(`${(await loadConfig(configDir, env)).dbPath}\n`);
     return;
   }
   if (cmd !== 'serve') {
     process.stderr.write('Usage: lisbon-server serve [--port N] [--config-dir DIR] | token | path | install-service [--enable] [--port N] [--config-dir DIR] | uninstall-service [--apply]\n');
     process.exit(1);
   }
-  const cfg = await loadConfig(configDir);
+  const cfg = await loadConfig(configDir, env);
   const port = flagPort ?? cfg.port;
   let store: Awaited<ReturnType<typeof createStore>>;
   try {
-    store = await createStore({ configDir });
+    store = await createStore({ configDir, env });
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     if (/lock|busy|locked/i.test(msg)) {

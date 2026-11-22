@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { isAbsolute, join } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 
 export interface Config { token: string; port: number; dbPath: string }
 
@@ -17,6 +17,24 @@ export function defaultDbPath(platform: string, home: string): string {
 }
 
 export const configPath = (dir: string): string => join(dir, 'config.json');
+
+/**
+ * Default database location for a config dir. When the user passed an explicit `--config-dir`
+ * that is not the standard one (a test or a second instance), the database defaults to
+ * `<configDir>/lisbon.db` so the real user data dir is never touched. The service unit always
+ * passes `--config-dir` with the standard dir, which keeps the platform default.
+ */
+export function defaultDbPathFor(o: { configDir: string; explicit: boolean; platform: string; home: string }): string {
+  const custom = o.explicit && resolve(o.configDir) !== resolve(defaultConfigDir(o.platform, o.home));
+  return custom ? join(resolve(o.configDir), 'lisbon.db') : defaultDbPath(o.platform, o.home);
+}
+
+export interface ConfigEnv {
+  platform: string;
+  home: string;
+  /** Overrides the platform default dbPath (see defaultDbPathFor). */
+  dbDefault?: string;
+}
 
 export class ConfigError extends Error {
   constructor(file: string, detail: string) {
@@ -59,7 +77,7 @@ function validate(file: string, raw: unknown, defaults: Config | null): Config {
  */
 export async function loadConfig(
   dir: string,
-  env: { platform: string; home: string } = { platform: process.platform, home: process.env.HOME ?? '' },
+  env: ConfigEnv = { platform: process.platform, home: process.env.HOME ?? '' },
 ): Promise<Config> {
   const file = configPath(dir);
   let text: string;
@@ -70,7 +88,7 @@ export async function loadConfig(
     const cfg: Config = {
       token: randomBytes(32).toString('hex'),
       port: DEFAULT_PORT,
-      dbPath: defaultDbPath(env.platform, env.home),
+      dbPath: env.dbDefault ?? defaultDbPath(env.platform, env.home),
     };
     await saveConfig(dir, cfg);
     return cfg;
@@ -81,5 +99,5 @@ export async function loadConfig(
   } catch {
     throw new ConfigError(file, 'not valid JSON');
   }
-  return validate(file, raw, { token: '', port: DEFAULT_PORT, dbPath: defaultDbPath(env.platform, env.home) });
+  return validate(file, raw, { token: '', port: DEFAULT_PORT, dbPath: env.dbDefault ?? defaultDbPath(env.platform, env.home) });
 }

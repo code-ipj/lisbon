@@ -13,5 +13,4 @@ legend { padding: 0 4px; font-weight: 600; }
 .small { font-size: 12px; }
 .block { display: block; max-width: 250px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .target { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
-.link-btn { background: none; border: none; color: var(--accent); text-decoration: underline; justify-self: start; padding: 2px; }
 .error { margin: 0; }

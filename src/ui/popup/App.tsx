@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'preact/hooks';
 import type { ReminderStatus } from '../../background/api';
-import { sendBg } from '../data';
+import type { ConnectionStatus } from '../../core/store/types';
+import { ConnectionBanner } from '../ConnectionBanner';
+import { backgroundStatus, openSettings, sendBg } from '../data';
 import { formatDuration } from '../format';
 import { ThemeToggle } from '../ThemeToggle';
 import {
@@ -14,6 +16,9 @@ export interface PopupApi {
   start: (req: StartRequest) => Promise<{ ok: boolean; error?: string }>;
   cancel: () => Promise<void>;
   openDashboard: () => void;
+  /** Shared-store connection state from the background (null = unknown). */
+  connection?: () => Promise<ConnectionStatus | null>;
+  openSettings?: () => void;
 }
 
 export const chromeApi: PopupApi = {
@@ -33,8 +38,11 @@ export const chromeApi: PopupApi = {
     await sendBg({ type: 'reminder:cancel' });
   },
   openDashboard() {
-    void chrome.runtime.openOptionsPage();
+    // The options page is Settings; the dashboard is a normal extension page.
+    void chrome.tabs.create({ url: chrome.runtime.getURL('dashboard.html') });
   },
+  connection: backgroundStatus,
+  openSettings,
 };
 
 export function App({ api = chromeApi }: { api?: PopupApi }) {
@@ -45,6 +53,7 @@ export function App({ api = chromeApi }: { api?: PopupApi }) {
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [message, setMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [conn, setConn] = useState<ConnectionStatus | null>(null);
 
   useEffect(() => {
     let alive = true;
@@ -56,8 +65,11 @@ export function App({ api = chromeApi }: { api?: PopupApi }) {
       if (!isTrackableUrl(t?.url)) setForm((f) => ({ ...f, target: 'link' }));
       setLoaded(true);
     })();
+    // Not awaited before first paint: the status probe may wait for a timeout when the server is down.
+    void (api.connection?.() ?? Promise.resolve(null)).then((c) => { if (alive) setConn(c); }, () => undefined);
     return () => { alive = false; };
   }, [api]);
+  const toSettings = () => (api.openSettings ?? openSettings)();
 
   const tabOk = isTrackableUrl(tab?.url);
   const patch = (p: Partial<FormState>) => setForm((f) => ({ ...f, ...p }));
@@ -88,6 +100,8 @@ export function App({ api = chromeApi }: { api?: PopupApi }) {
         <h1>Lisbon</h1>
         <ThemeToggle />
       </header>
+
+      <ConnectionBanner status={conn} onOpenSettings={toSettings} compact />
 
       {active ? (
         <section class="card" aria-labelledby="h-active">
@@ -169,7 +183,10 @@ export function App({ api = chromeApi }: { api?: PopupApi }) {
         </form>
       )}
 
-      <button type="button" class="link-btn" onClick={() => api.openDashboard()}>Open dashboard</button>
+      <div class="row links">
+        <button type="button" class="link-btn" onClick={() => api.openDashboard()}>Open dashboard</button>
+        <button type="button" class="link-btn" onClick={toSettings}>Settings</button>
+      </div>
     </div>
   );
 }

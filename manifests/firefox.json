@@ -13,6 +13,10 @@
   "host_permissions": [
     "http://127.0.0.1:27183/*"
   ],
+  "optional_host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
   "background": {
     "scripts": [
       "background.js"
@@ -23,7 +27,7 @@
     "default_popup": "popup.html"
   },
   "options_ui": {
-    "page": "dashboard.html",
+    "page": "settings.html",
     "open_in_tab": true
   },
   "content_security_policy": {

@@ -15,6 +15,7 @@ export default defineConfig(({ mode }) => {
     background: resolve(import.meta.dirname, 'src/background/index.ts'),
     popup: resolve(root, 'popup.html'),
     dashboard: resolve(root, 'dashboard.html'),
+    settings: resolve(root, 'settings.html'),
   };
 
   return {
