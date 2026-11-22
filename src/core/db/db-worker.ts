@@ -12,6 +12,8 @@ export interface Db {
 interface TursoStatement {
   run(...params: unknown[]): Promise<unknown>;
   all(...params: unknown[]): Promise<unknown[]>;
+  /** Releases the prepared statement. */
+  close?(): void | Promise<void>;
 }
 interface TursoConnection {
   exec(sql: string): Promise<unknown>;
@@ -35,11 +37,22 @@ export async function openDb(opts: OpenOptions = {}): Promise<Db> {
   const conn = await connect(path);
   return {
     async exec(sql, params) {
-      if (params && params.length) await (await conn.prepare(sql)).run(...params);
-      else await conn.exec(sql);
+      if (params && params.length) {
+        const stmt = await conn.prepare(sql);
+        try {
+          await stmt.run(...params);
+        } finally {
+          await stmt.close?.();
+        }
+      } else await conn.exec(sql);
     },
     async all<T>(sql: string, params?: Params) {
-      return (await (await conn.prepare(sql)).all(...(params ?? []))) as T[];
+      const stmt = await conn.prepare(sql);
+      try {
+        return (await stmt.all(...(params ?? []))) as T[];
+      } finally {
+        await stmt.close?.();
+      }
     },
     close: () => conn.close(),
   };
